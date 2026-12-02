@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Calendar silhouette, deliberately secondary to the alarm clock. -->
+    <path
+        android:fillColor="#FF000000"
+        android:pathData="M58,31 L89,31 Q94,31 94,36 L94,82 Q94,87 89,87 L58,87 Z M64,25 L69,25 L69,38 L64,38 Z M83,25 L88,25 L88,38 L83,38 Z" />
+
+    <!-- Twin bells, hammer, clock body, and feet. -->
+    <path
+        android:fillColor="#FF000000"
+        android:pathData="M20,32 Q14,23 24,18 Q34,14 40,24 Z M55,24 Q62,14 72,18 Q82,23 76,32 Z M45,17 L51,17 L51,29 L45,29 Z M25,80 L32,83 L25,94 L19,91 Z M64,83 L71,80 L77,91 L71,94 Z" />
+    <path
+        android:fillColor="#FF000000"
+        android:fillType="evenOdd"
+        android:pathData="M48,27 A31,31 0,1 1,48 89 A31,31 0,1 1,48 27 Z M48,35 A23,23 0,1 0,48 81 A23,23 0,1 0,48 35 Z" />
+
+    <!-- Readable clock hands retain identity at themed-icon size. -->
+    <path
+        android:fillColor="#FF000000"
+        android:pathData="M45,55 L29,44 L26,49 L45,63 Z M45,56 L63,41 L68,46 L50,63 Z M44,54 A6,6 0,1 0,56 54 A6,6 0,1 0,44 54 Z" />
+
+    <!-- Minimal calendar grid cue. -->
+    <path
+        android:fillColor="#FF000000"
+        android:pathData="M63,48 L70,48 L70,55 L63,55 Z M75,48 L82,48 L82,55 L75,55 Z M84,48 L91,48 L91,55 L84,55 Z M63,60 L70,60 L70,67 L63,67 Z M75,60 L82,60 L82,67 L75,67 Z M84,60 L91,60 L91,67 L84,67 Z M75,72 L82,72 L82,79 L75,79 Z M84,72 L91,72 L91,79 L84,79 Z" />
+</vector>

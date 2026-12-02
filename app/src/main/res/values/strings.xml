@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Alarm Companion</string>
+    <string name="alarm_channel_name">Active alarms</string>
+    <string name="alarm_channel_description">Foreground notifications for alarms that are currently firing</string>
+    <string name="widget_description">Alarm Companion schedule dashboard</string>
+    <string name="widget_urgency_icon">Urgency</string>
+    <string name="media_pause_widget_description">One-tap media pause timer</string>
+</resources>

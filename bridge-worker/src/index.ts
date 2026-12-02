@@ -1,0 +1,103 @@
+import { OAuthProvider, type OAuthProviderOptions } from "@cloudflare/workers-oauth-provider";
+import { createAuthorizationHandler } from "./authorization.ts";
+import { configReady, configurationError, healthResponse, instanceIdentityMatches } from "./config.ts";
+import { ORIGIN, RESOURCE, SUPPORTED_SCOPES } from "./constants.ts";
+import { protectedMcpHandler } from "./mcp.ts";
+import { isAllowedOAuthClientId, readBoundedForm } from "./security.ts";
+import type { Env } from "./types.ts";
+import { deviceRoute } from "./device.ts";
+import { materializeAll } from "./series.ts";
+import { processSheetOutbox, repairSheetMirror } from "./sheets.ts";
+import { publicPageResponse } from "./public.ts";
+
+export interface WorkerOptions {
+  fetchImpl?: typeof fetch;
+  additionalTestClientIds?: ReadonlySet<string>;
+}
+
+export function providerOptions(options: WorkerOptions = {}): OAuthProviderOptions<Env> {
+  const application = createAuthorizationHandler(options);
+  return {
+    apiRoute: "/mcp",
+    apiHandler: protectedMcpHandler,
+    defaultHandler: {
+      async fetch(request, env, ctx) {
+        const url = new URL(request.url);
+        if (url.pathname === "/health") {
+          if (request.method !== "GET") {
+            return new Response("Method not allowed", { status: 405, headers: { Allow: "GET" } });
+          }
+          return healthResponse(env);
+        }
+        const publicPage = publicPageResponse(request);
+        if (publicPage) return publicPage;
+        if (!configReady(env)) return configurationError();
+        const device = await deviceRoute(request, env, ctx);
+        if (device) return device;
+        return application.fetch!(request, env, ctx);
+      },
+    },
+    authorizeEndpoint: "/authorize",
+    tokenEndpoint: "/oauth/token",
+    scopesSupported: [...SUPPORTED_SCOPES],
+    resourceMetadata: {
+      resource: RESOURCE,
+      authorization_servers: [ORIGIN],
+      scopes_supported: [...SUPPORTED_SCOPES],
+      bearer_methods_supported: ["header"],
+      resource_name: "Alarm Companion",
+    },
+    clientIdMetadataDocumentEnabled: true,
+    allowImplicitFlow: false,
+    allowPlainPKCE: false,
+  };
+}
+
+export function createStagingWorker(options: WorkerOptions = {}) {
+  const provider = new OAuthProvider<Env>(providerOptions(options));
+  return {
+    async fetch(request: Request, env: Env, ctx: ExecutionContext) {
+      const url = new URL(request.url);
+      if (url.pathname === "/health") {
+        if (request.method !== "GET") {
+          return new Response("Method not allowed", { status: 405, headers: { Allow: "GET" } });
+        }
+        return healthResponse(env);
+      }
+      const publicPage = publicPageResponse(request);
+      if (publicPage) return publicPage;
+      if (!configReady(env)) return configurationError();
+      const device = await deviceRoute(request, env, ctx);
+      if (device) return device;
+      if (url.pathname === "/oauth/token") {
+        if (request.method === "POST") {
+          if (request.headers.has("authorization")) {
+            return Response.json({ error: "invalid_client" }, { status: 401 });
+          }
+          const form = await readBoundedForm(request.clone() as unknown as Request);
+          if (!form) return Response.json({ error: "invalid_request" }, { status: 400 });
+          const clientIds = form.getAll("client_id");
+          if (
+            clientIds.length !== 1 ||
+            !isAllowedOAuthClientId(
+              clientIds[0]!,
+              options.additionalTestClientIds ?? new Set(),
+            )
+          ) {
+            return Response.json({ error: "invalid_client" }, { status: 401 });
+          }
+        }
+      }
+      return provider.fetch(request, env, ctx);
+    },
+    async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext) {
+      if (!instanceIdentityMatches(env)) return;
+      const minute=Math.floor(controller.scheduledTime/60_000);
+      ctx.waitUntil(processSheetOutbox(env).catch(()=>undefined));
+      if(minute%60===0)ctx.waitUntil(repairSheetMirror(env).then(()=>processSheetOutbox(env)).catch(()=>undefined));
+      if(minute%360===0)ctx.waitUntil(materializeAll(env));
+    },
+  } satisfies ExportedHandler<Env>;
+}
+
+export default createStagingWorker();

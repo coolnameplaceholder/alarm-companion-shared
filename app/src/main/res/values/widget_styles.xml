@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="WidgetScheduleRow">
+        <item name="android:layout_width">0dp</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:layout_weight">1</item>
+        <item name="android:ellipsize">end</item>
+        <item name="android:maxLines">1</item>
+        <item name="android:paddingTop">6dp</item>
+        <item name="android:paddingBottom">6dp</item>
+        <item name="android:textColor">#E2E8F0</item>
+        <item name="android:textSize">12sp</item>
+    </style>
+    <style name="WidgetPriorityIcon">
+        <item name="android:layout_width">22dp</item>
+        <item name="android:layout_height">22dp</item>
+        <item name="android:layout_marginStart">6dp</item>
+        <item name="android:contentDescription">@string/widget_urgency_icon</item>
+        <item name="android:scaleType">centerInside</item>
+    </style>
+</resources>

@@ -1,0 +1,10 @@
+PRAGMA foreign_keys = ON;
+CREATE TABLE IF NOT EXISTS alarms (alarm_id TEXT PRIMARY KEY NOT NULL,revision INTEGER NOT NULL CHECK(revision>0),fire_at TEXT NOT NULL,fire_at_epoch_ms INTEGER NOT NULL,display_timezone TEXT NOT NULL,label TEXT NOT NULL CHECK(length(label) BETWEEN 1 AND 200),mode TEXT NOT NULL CHECK(mode IN('loud','vibrate','silent')),canceled INTEGER NOT NULL DEFAULT 0 CHECK(canceled IN(0,1)),created_at TEXT NOT NULL,updated_at TEXT NOT NULL,canceled_at TEXT);
+CREATE TABLE IF NOT EXISTS alarm_commands (command_id TEXT PRIMARY KEY NOT NULL,request_id TEXT NOT NULL UNIQUE,alarm_id TEXT NOT NULL,revision INTEGER NOT NULL,command_type TEXT NOT NULL CHECK(command_type IN('schedule','cancel')),created_at TEXT NOT NULL,FOREIGN KEY(alarm_id) REFERENCES alarms(alarm_id));
+CREATE TABLE IF NOT EXISTS alarm_history (sequence INTEGER PRIMARY KEY AUTOINCREMENT,alarm_id TEXT NOT NULL,revision INTEGER NOT NULL,state TEXT NOT NULL,observed_at TEXT NOT NULL,acknowledgement_id TEXT UNIQUE,detail TEXT,FOREIGN KEY(alarm_id) REFERENCES alarms(alarm_id));
+CREATE INDEX IF NOT EXISTS idx_history_alarm ON alarm_history(alarm_id,sequence DESC);
+CREATE TABLE IF NOT EXISTS pairing_tokens (token_hash TEXT PRIMARY KEY NOT NULL,expires_at INTEGER NOT NULL,used_at INTEGER,created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS devices (key_id TEXT PRIMARY KEY NOT NULL,secret_b64 TEXT NOT NULL,created_at INTEGER NOT NULL,revoked_at INTEGER,push_token TEXT,push_updated_at INTEGER);
+CREATE TABLE IF NOT EXISTS device_nonces (key_id TEXT NOT NULL,nonce TEXT NOT NULL,expires_at INTEGER NOT NULL,PRIMARY KEY(key_id,nonce));
+CREATE TABLE IF NOT EXISTS health_reports (key_id TEXT PRIMARY KEY NOT NULL,report_json TEXT NOT NULL,observed_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS rate_limits (bucket TEXT PRIMARY KEY NOT NULL,count INTEGER NOT NULL,expires_at INTEGER NOT NULL);

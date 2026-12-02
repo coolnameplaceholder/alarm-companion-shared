@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+    android:minWidth="70dp"
+    android:minHeight="70dp"
+    android:minResizeWidth="70dp"
+    android:minResizeHeight="70dp"
+    android:targetCellWidth="1"
+    android:targetCellHeight="1"
+    android:initialLayout="@layout/widget_media_pause"
+    android:previewLayout="@layout/widget_media_pause"
+    android:configure="com.openai.alarmcompanion.widget.MediaPauseWidgetConfigActivity"
+    android:widgetFeatures="reconfigurable"
+    android:resizeMode="none"
+    android:widgetCategory="home_screen"
+    android:description="@string/media_pause_widget_description" />

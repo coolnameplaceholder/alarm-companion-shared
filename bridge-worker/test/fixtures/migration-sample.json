@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "items": [
+    {"kind":"one_time","source_id":"calendar-one","label":"One","mode":"silent","timezone":"America/New_York","fire_at":"2026-10-07T12:00:00Z"},
+    {"kind":"series","source_id":"calendar-series","label":"Review","mode":"vibrate","timezone":"America/New_York","time_local":"08:00","start_date":"2026-10-01","recurrence":{"kind":"daily"},"exceptions":[{"local_date":"2026-10-08","kind":"skip"}]}
+  ]
+}

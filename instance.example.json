@@ -1,0 +1,13 @@
+{
+  "label": "Alarm Companion",
+  "origin": "https://YOUR-WORKER.YOUR-SUBDOMAIN.workers.dev",
+  "workerName": "alarm-companion-friend",
+  "cloudflareAccountId": "REPLACE_WITH_32_HEX_ACCOUNT_ID",
+  "ownerGithubId": "REPLACE_WITH_NUMERIC_GITHUB_USER_ID",
+  "githubClientId": "REPLACE_WITH_OAUTH_APP_CLIENT_ID",
+  "googleEmail": "YOUR_OWN_GOOGLE_EMAIL",
+  "databaseId": "REPLACE_WITH_NEW_D1_UUID",
+  "oauthKvId": "REPLACE_WITH_NEW_KV_ID",
+  "firebaseProjectId": "YOUR_OWN_FIREBASE_PROJECT_ID",
+  "timezone": "America/New_York"
+}

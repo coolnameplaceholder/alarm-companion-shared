@@ -3,6 +3,7 @@ package com.openai.alarmcompanion.platform
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import com.openai.alarmcompanion.ServiceLocator
 import com.openai.alarmcompanion.time.OneTimeAlarmTime
 import com.openai.alarmcompanion.time.SystemClockChangeAction
 import com.openai.alarmcompanion.time.SystemClockChangeKind
@@ -28,6 +29,8 @@ class SystemTimeChangeReceiver : BroadcastReceiver() {
         val pending = goAsync()
         EXECUTOR.execute {
             try {
+                if (kind == SystemClockChangeKind.WALL_CLOCK_SET)
+                    runCatching { DailyArrivalWake.invalidateAfterClockSet(context.applicationContext,ServiceLocator.store(context)) }
                 RearmCoordinator(context.applicationContext).rearm(intent.action ?: "system_time_changed")
                 ScheduledActionRecovery(context.applicationContext).recover()
                 runCatching { com.openai.alarmcompanion.reconcile.ConditionalRuntime.recover(context.applicationContext) }

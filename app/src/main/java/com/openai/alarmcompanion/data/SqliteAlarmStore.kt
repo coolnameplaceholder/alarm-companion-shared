@@ -24,6 +24,14 @@ class SqliteAlarmStore(private val helper: AlarmDatabase) : AlarmStore {
             }
 
             val existing = queryAlarm(this, command.alarmId)
+            val daily = queryDailyAlarm(this, command.alarmId, command.revision)
+            if (daily != null && daily.cycle != command.dailyCycle) {
+                return@transaction SchedulePersistResult(SchedulePersistOutcome.CONFLICT, head ?: command.revision, existing)
+            }
+            if (daily?.suppressed == true || (command.dailyCycle != null && head != command.revision &&
+                    hasDailyFire(this, command.alarmId))) {
+                return@transaction SchedulePersistResult(SchedulePersistOutcome.TERMINAL_DUPLICATE, head ?: command.revision, existing)
+            }
             if (head == command.revision) {
                 if (existing == null) {
                     return@transaction SchedulePersistResult(SchedulePersistOutcome.CONFLICT, head, null)
@@ -81,6 +89,7 @@ class SqliteAlarmStore(private val helper: AlarmDatabase) : AlarmStore {
                 putNull("output_started_at_epoch_ms")
             }
             insertWithOnConflict("alarms", null, values, SQLiteDatabase.CONFLICT_REPLACE)
+            command.dailyCycle?.let { insertDailyAlarm(this, command.alarmId, command.revision, it) }
             appendEvent(this, command.alarmId, command.revision, AlarmEventType.PERSISTED, nowEpochMs, assistanceDetail)
             SchedulePersistResult(SchedulePersistOutcome.NEW, command.revision, queryAlarm(this, command.alarmId))
         }
@@ -174,7 +183,56 @@ class SqliteAlarmStore(private val helper: AlarmDatabase) : AlarmStore {
         }
     }
 
-    override fun markFiredIfCurrent(alarmId: String, revision: Long, nowEpochMs: Long): FireDecision {
+    override fun dailyAlarm(alarmId: String, revision: Long): DailyAlarmCheckpoint? =
+        queryDailyAlarm(helper.readableDatabase, alarmId, revision)
+
+    override fun qualifyDailyArrival(
+        alarmId: String, revision: Long, cycle: DailyCycleAlarm, qualifiedAt: Long, earlyFireAt: Long
+    ): DailyAlarmCheckpoint? = helper.writableDatabase.transaction {
+        val daily = queryDailyAlarm(this, alarmId, revision) ?: return@transaction null
+        val alarm = queryAlarm(this, alarmId) ?: return@transaction null
+        if (daily.suppressed || daily.firstFiredAtEpochMs != null || daily.cycle != cycle ||
+            !isCurrent(this, alarmId, revision) || alarm.state != AlarmState.ARMED || alarm.mode != AlarmMode.VIBRATE ||
+            alarm.fireAtEpochMs != cycle.cutoffAtEpochMs || qualifiedAt > earlyFireAt ||
+            earlyFireAt >= cycle.cutoffAtEpochMs) return@transaction null
+        if (daily.earlyFireAtEpochMs != null) return@transaction daily
+        update("daily_cycle_alarms", ContentValues().apply {
+            put("qualified_at", qualifiedAt)
+            put("early_fire_at", earlyFireAt)
+        }, "alarm_id=? AND revision=?", arrayOf(alarmId, revision.toString()))
+        daily.copy(qualifiedAtEpochMs = qualifiedAt, earlyFireAtEpochMs = earlyFireAt)
+    }
+
+    override fun suppressDailyAlarm(alarmId: String, revision: Long, cycle: DailyCycleAlarm) {
+        helper.writableDatabase.transaction {
+            val daily = queryDailyAlarm(this, alarmId, revision)
+            if (daily == null) insertDailyAlarm(this, alarmId, revision, cycle, suppressed = true)
+            else if (daily.cycle == cycle) update("daily_cycle_alarms", ContentValues().apply {
+                put("suppressed", 1)
+            }, "alarm_id=? AND revision=?", arrayOf(alarmId, revision.toString()))
+        }
+    }
+
+    override fun pendingDailyArrivalIds(): List<String> = helper.readableDatabase.rawQuery(
+        "SELECT DISTINCT alarm_id FROM daily_cycle_alarms WHERE first_fired_at IS NULL AND early_fire_at IS NOT NULL",
+        null
+    ).use { rows -> buildList { while (rows.moveToNext()) add(rows.getString(0)) } }
+
+    override fun invalidatePendingDailyArrival(alarmId: String): Boolean = helper.writableDatabase.update(
+        "daily_cycle_alarms", ContentValues().apply { putNull("qualified_at"); putNull("early_fire_at") },
+        "alarm_id=? AND first_fired_at IS NULL AND early_fire_at IS NOT NULL", arrayOf(alarmId)
+    ) > 0
+
+    override fun markFiredIfCurrent(alarmId: String, revision: Long, nowEpochMs: Long): FireDecision =
+        markScheduledFireIfCurrent(alarmId, revision, nowEpochMs, null)
+
+    override fun markScheduledFireIfCurrent(alarmId: String, revision: Long, nowEpochMs: Long, expectedAt: Long?): FireDecision =
+        markFire(alarmId, revision, nowEpochMs, expectedAt, earlyArrival = false)
+
+    override fun markDailyArrivalFiredIfCurrent(alarmId: String, revision: Long, nowEpochMs: Long, expectedAt: Long): FireDecision =
+        markFire(alarmId, revision, nowEpochMs, expectedAt, earlyArrival = true)
+
+    private fun markFire(alarmId: String, revision: Long, nowEpochMs: Long, expectedAt: Long?, earlyArrival: Boolean): FireDecision {
         val db = helper.writableDatabase
         return db.transaction {
             val head = highestRevision(this, alarmId)
@@ -193,6 +251,27 @@ class SqliteAlarmStore(private val helper: AlarmDatabase) : AlarmStore {
                 FireDecision.ALLOW -> Unit
             }
             requireNotNull(record)
+            val daily = queryDailyAlarm(this, alarmId, revision)
+            if (earlyArrival && daily == null) return@transaction FireDecision.REJECT_STATE
+            if (daily != null) {
+                val cutoff = daily.cycle.cutoffAtEpochMs
+                val valid = !daily.suppressed && record.mode == AlarmMode.VIBRATE && if (earlyArrival) {
+                    record.state == AlarmState.ARMED && record.fireAtEpochMs == cutoff &&
+                        daily.firstFiredAtEpochMs == null && expectedAt != null && daily.earlyFireAtEpochMs == expectedAt &&
+                        nowEpochMs in expectedAt until cutoff &&
+                        daily.qualifiedAtEpochMs?.let { nowEpochMs-it in 0 until DailyAlarmCheckpoint.MAX_EARLY_DELIVERY_AGE_MS } == true
+                } else {
+                    (expectedAt == null || expectedAt == record.fireAtEpochMs) && nowEpochMs >= record.fireAtEpochMs &&
+                        (daily.firstFiredAtEpochMs != null || nowEpochMs >= cutoff)
+                }
+                if (!valid) {
+                    appendEvent(this, alarmId, revision, AlarmEventType.STALE_FIRE_SUPPRESSED, nowEpochMs, "daily_cycle_fire_guard")
+                    return@transaction FireDecision.REJECT_STATE
+                }
+                if (daily.firstFiredAtEpochMs == null) update("daily_cycle_alarms", ContentValues().apply {
+                    put("first_fired_at", nowEpochMs)
+                }, "alarm_id=? AND revision=?", arrayOf(alarmId, revision.toString()))
+            }
             if (policy.inferArmedFromDelivery) {
                 // Delivery of this exact current PendingIntent proves registration succeeded even if
                 // the process died between AlarmManager.setAlarmClock and the ARMED DB commit.
@@ -208,6 +287,30 @@ class SqliteAlarmStore(private val helper: AlarmDatabase) : AlarmStore {
             FireDecision.ALLOW
         }
     }
+
+    private fun queryDailyAlarm(db: SQLiteDatabase, id: String, revision: Long): DailyAlarmCheckpoint? =
+        db.query("daily_cycle_alarms", null, "alarm_id=? AND revision=?", arrayOf(id, revision.toString()),
+            null, null, null).use { row ->
+            if (!row.moveToFirst()) null else DailyAlarmCheckpoint(id, revision,
+                DailyCycleAlarm(row.string("routine_id"), row.string("cycle_date"), row.long("cutoff_at")),
+                row.nullableLong("qualified_at"), row.nullableLong("early_fire_at"), row.nullableLong("first_fired_at"),
+                row.int("suppressed") != 0)
+        }
+
+    private fun insertDailyAlarm(db: SQLiteDatabase, id: String, revision: Long, cycle: DailyCycleAlarm, suppressed: Boolean = false) {
+        db.insertOrThrow("daily_cycle_alarms", null, ContentValues().apply {
+            put("alarm_id", id)
+            put("revision", revision)
+            put("routine_id", cycle.routineId)
+            put("cycle_date", cycle.cycleDate)
+            put("cutoff_at", cycle.cutoffAtEpochMs)
+            put("suppressed", if (suppressed) 1 else 0)
+        })
+    }
+
+    private fun hasDailyFire(db: SQLiteDatabase, id: String): Boolean =
+        db.rawQuery("SELECT 1 FROM daily_cycle_alarms WHERE alarm_id=? AND first_fired_at IS NOT NULL LIMIT 1",
+            arrayOf(id)).use { it.moveToFirst() }
 
     override fun markOutputStartedIfCurrent(
         alarmId: String,

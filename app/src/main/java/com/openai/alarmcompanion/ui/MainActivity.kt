@@ -137,10 +137,7 @@ class MainActivity:Activity(){
         if(::ringingControls.isInitialized)ringingControls.refresh()
         runCatching {
             com.openai.alarmcompanion.platform.context.ContextSensorRegistry.reconcile(this)
-            if(com.openai.alarmcompanion.platform.context.ContextSensorRegistry.optedIn(this) &&
-                com.openai.alarmcompanion.platform.context.ContextSensorRegistry.hasLocationPermission(this)) {
-                startForegroundService(Intent(this,com.openai.alarmcompanion.platform.context.ContextConfirmationService::class.java))
-            }
+            com.openai.alarmcompanion.platform.context.ContextConfirmationService.startForUser(this)
         }
         if(!timeReceiverRegistered){
             val filter=IntentFilter().apply{addAction(Intent.ACTION_DATE_CHANGED);addAction(Intent.ACTION_TIME_CHANGED);addAction(Intent.ACTION_TIMEZONE_CHANGED);addAction(com.openai.alarmcompanion.platform.ActiveAlarmControls.ACTION_CHANGED)}
@@ -253,6 +250,7 @@ class MainActivity:Activity(){
             menu.add("Jump to date")
             menu.add("Activity & Stats")
             menu.add("Waiting for context")
+            menu.add("Open phone Clock")
             menu.add("Media pause timers")
             menu.add("Settings").setIcon(R.drawable.ic_ui_settings)
             setOnMenuItemClickListener{item->
@@ -264,6 +262,13 @@ class MainActivity:Activity(){
                     "Jump to date"->showJump()
                     "Activity & Stats"->startActivity(Intent(this@MainActivity,ActivityStatsActivity::class.java))
                     "Waiting for context"->startActivity(Intent(this@MainActivity,ContextPlansActivity::class.java))
+                    "Open phone Clock" -> try {
+                        startActivity(Intent(android.provider.AlarmClock.ACTION_SHOW_ALARMS))
+                    } catch (_: android.content.ActivityNotFoundException) {
+                        Toast.makeText(this@MainActivity, "Open your Clock app to set a phone-only alarm.", Toast.LENGTH_LONG).show()
+                    } catch (_: SecurityException) {
+                        Toast.makeText(this@MainActivity, "Open your Clock app to set a phone-only alarm.", Toast.LENGTH_LONG).show()
+                    }
                     "Media pause timers"->startActivity(Intent(this@MainActivity,ScheduledActionsActivity::class.java))
                     "Settings"->startActivity(Intent(this@MainActivity,SettingsActivity::class.java))
                 }
@@ -831,6 +836,7 @@ class MainActivity:Activity(){
 
     private fun showItem(item:ControlCenterItem){
         dismissMutationSurfaces();selection=selection.select(item.stableId)
+        val dailyRoutine = item.alarmId?.let { id -> item.revision?.let { ServiceLocator.store(this).dailyAlarm(id, it) } }
         val details=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setPadding(dp(24),dp(20),dp(24),dp(24));background=round(if(darkMode)Color.rgb(15,23,42) else Color.WHITE,ProductDesign.RADIUS_SHEET)}
         val entity=if(item.entityKind==ScheduleEntityKind.EVENT)"Event" else "Reminder"
         val heading=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL;gravity=Gravity.TOP}
@@ -849,7 +855,9 @@ class MainActivity:Activity(){
                     LinearLayout.LayoutParams(-1,-2).apply{bottomMargin=dp(12)})
             }
         }
-        if(item.alarmId!=null||item.calendarEventId!=null){
+        if(dailyRoutine!=null){
+            details.addView(label("Daily arrival reminder · vibration only\nThis is the cutoff if an earlier arrival has not fired. Manage the whole daily reminder under Waiting reminders.",14,mutedColor,false))
+        }else if(item.alarmId!=null||item.calendarEventId!=null){
             details.addView(sectionLabel("URGENCY"));details.addView(urgencyControl(item))
         }
         details.addView(sectionLabel("DETAILS").apply{setPadding(0,dp(14),0,dp(6))})
@@ -860,11 +868,15 @@ class MainActivity:Activity(){
             details.addView(label("Calendar write permission is required to edit this event’s notes.",13,mutedColor,false))
         if(item.recurring)details.addView(label("↻ Repeats · changes can apply once or from this occurrence forward",13,mutedColor,false).apply{setPadding(0,dp(16),0,dp(8))})
         details.addView(sectionLabel("ACTIONS").apply{setPadding(0,dp(16),0,dp(7))})
+        if(dailyRoutine!=null){
+            details.addView(actionButton("Manage daily reminder") { dismissMutationSurfaces(); startActivity(Intent(this,ContextPlansActivity::class.java)) })
+        }else{
         if(item.source==ControlItemSource.ALARM_COMPANION&&item.revision!=null&&!item.snoozed&&item.startEpochMs>System.currentTimeMillis())
             details.addView(actionButton("Edit title"){showTitleEditor(item)})
         details.addView(actionButton("Edit details"){showDetailsEditor(item)})
         details.addView(actionButton("Reschedule"){showReschedule(item)})
         details.addView(actionButton(if(item.recurring)"Cancel repeating item…" else "Cancel item",destructive=true){confirmCancel(item)}.apply{layoutParams=LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,dp(52)).apply{setMargins(0,dp(12),0,0)}})
+        }
         itemDialog=productDialog(ScrollView(this).apply{addView(details)}).also{dialog->dialog.setOnDismissListener{if(itemDialog===dialog){itemDialog=null;selection=selection.clear()}};dialog.show()}
     }
 
@@ -1108,7 +1120,7 @@ class MainActivity:Activity(){
             runOnUiThread{when(result){
                 is SafeRescheduleResult.Armed,is SafeRescheduleResult.Deferred,is SafeRescheduleResult.CalendarOnly->showCommittedMove(item,updated!!,scope)
                 is SafeRescheduleResult.Failed->{
-                    mutationFailure(if(item.calendarEventId!=null)"Calendar moved; linked reminder needs repair." else if(result.serverCommitted)"Time saved, but phone scheduling needs retry." else "Couldn’t reschedule. Check your connection and retry.")
+                    mutationFailure(if(item.calendarEventId!=null)"Calendar moved; linked reminder needs repair." else if(result.serverCommitted)"The server accepted the time. Check this phone for confirmation." else "New time unconfirmed. Check the schedule when sync returns before changing it again.")
                     if(item.calendarEventId!=null||result.serverCommitted){loader.invalidate();refreshAsync()}
                 }
             }}

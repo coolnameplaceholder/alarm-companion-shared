@@ -3,6 +3,7 @@ package com.openai.alarmcompanion.data
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
+import com.openai.alarmcompanion.core.DailyAlarmCheckpoint
 import com.openai.alarmcompanion.core.context.*
 import org.json.JSONArray
 import org.json.JSONObject
@@ -132,7 +133,7 @@ class SqliteConditionalStore(context: Context, databaseName:String="conditional_
             if(stored.cursor.stageOrdinal>=plan.stages.size||plan.stages[stored.cursor.stageOrdinal].id!=qualification.stageId)return false
             val activationId=ContextIdentity.activationId(plan.id)
             val fireAt=nowMs+5_000L
-            db.execSQL("UPDATE plan SET consumed=1,cursor_json=? WHERE plan_id=? AND consumed=0",arrayOf(cursorJson(stored.cursor.copy(consumed=true,state=if(plan.canceled)ContextState.CANCELED else ContextState.COMMITTED)).toString(),plan.id))
+            db.execSQL("UPDATE plan SET consumed=1,cursor_json=? WHERE plan_id=? AND consumed=0",arrayOf(cursorJson(stored.cursor.copy(consumed=true,state=if(plan.canceled)ContextState.CANCELED else ContextState.COMMITTED,placeOrigin=null)).toString(),plan.id))
             db.execSQL("INSERT INTO receipt VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",arrayOf(plan.id,activationId,plan.grantId,plan.desiredRevision,plan.definitionHash,qualification.stageId,qualification.occurrenceId,qualification.qualifiedAtEpochMs,fireAt,mode,plan.delivery,plan.label,plan.notes,plan.timezone,plan.noteTitle,plan.notesPreview))
             db.execSQL("INSERT INTO dispatch VALUES(?,?,?,?,NULL)",arrayOf(plan.id,1,fireAt,if(mode=="live"&&plan.delivery!="calendar_only")"PENDING" else "SKIPPED"))
             val payload=JSONObject().put("activation_id",activationId).put("stage_id",qualification.stageId).put("occurrence_id",qualification.occurrenceId).put("qualified_at",observedAt).put("fire_at",java.time.Instant.ofEpochMilli(fireAt).toString()).put("alarm_revision",1).put("mode",mode)
@@ -140,6 +141,36 @@ class SqliteConditionalStore(context: Context, databaseName:String="conditional_
             db.execSQL("DELETE FROM evidence WHERE plan_id=?",arrayOf(plan.id))
             db.setTransactionSuccessful();return true
         } finally {db.endTransaction()}
+    }
+
+    /** The native device-protected fire transaction is the winner. No second alarm is dispatched here. */
+    fun completeDaily(plan: ContextPlan, native: DailyAlarmCheckpoint, observedAt: String): Boolean {
+        val cycle = plan.dailyCycle ?: return false
+        val fired = native.firstFiredAtEpochMs ?: return false
+        if (native.alarmId != cycle.alarmId || native.revision != cycle.alarmRevision || native.cycle != cycle.alarm) return false
+        val arrival = fired < cycle.alarm.cutoffAtEpochMs
+        val qualified = native.qualifiedAtEpochMs
+        if (arrival && (qualified == null || qualified !in cycle.windowStartEpochMs..fired)) return false
+        val payload = JSONObject().put("alarm_id",native.alarmId).put("alarm_revision",native.revision)
+            .put("outcome",if (arrival) "arrival" else "cutoff").put("fired_at",java.time.Instant.ofEpochMilli(fired).toString())
+        if (arrival) payload.put("qualified_at",java.time.Instant.ofEpochMilli(requireNotNull(qualified)).toString())
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val stored = get(plan.id) ?: return false
+            if (stored.consumed || stored.canceled || stored.revision != plan.desiredRevision || stored.hash != plan.definitionHash ||
+                stored.grantId != plan.grantId) return false
+            val consumed = stored.cursor.copy(consumed=true,state=ContextState.COMMITTED,stageOrdinal=0,placeOrigin=null,
+                activeOccurrenceId=null,activeOccurrenceEndsAtMs=null)
+            db.execSQL("UPDATE plan SET consumed=1,cursor_json=? WHERE plan_id=?",
+                arrayOf(cursorJson(consumed).toString(),plan.id))
+            appendReport(db,plan.id,stored.grantId,"daily_completion",stored.revision,stored.hash,payload,observedAt)
+            db.execSQL("DELETE FROM evidence WHERE plan_id=?",arrayOf(plan.id))
+            db.setTransactionSuccessful()
+            return true
+        } finally {
+            db.endTransaction()
+        }
     }
 
     fun dispatch(planId:String):Dispatch? = readableDatabase.rawQuery("SELECT r.plan_id,r.activation_id,d.alarm_revision,d.fire_at,r.qualified_at,r.mode,r.delivery,r.label,r.notes,r.timezone,d.status,r.note_title,r.notes_preview FROM dispatch d JOIN receipt r ON r.plan_id=d.plan_id WHERE d.plan_id=?",arrayOf(planId)).use{c->if(!c.moveToFirst())null else Dispatch(c.getString(0),c.getString(1),c.getLong(2),c.getLong(3),c.getLong(4),c.getString(5),c.getString(6),c.getString(7),if(c.isNull(8))null else c.getString(8),c.getString(9),c.getString(10),if(c.isNull(11))null else c.getString(11),c.getString(12))}
@@ -180,9 +211,64 @@ class SqliteConditionalStore(context: Context, databaseName:String="conditional_
     fun lifecycleReady(alarmId:String):Boolean = readableDatabase.rawQuery("SELECT EXISTS(SELECT 1 FROM receipt r JOIN report p ON p.plan_id=r.plan_id WHERE r.activation_id=? AND p.acknowledged=0 AND p.kind IN ('trigger','delivery'))",arrayOf(alarmId)).use{c->c.moveToFirst();c.getInt(0)==0}
 
     fun pendingReports(limit:Int=50):List<Report> = readableDatabase.rawQuery("SELECT plan_id,device_sequence,grant_id,kind,revision,definition_hash,payload_json,observed_at FROM report WHERE acknowledged=0 ORDER BY plan_id,device_sequence LIMIT ?",arrayOf(limit.toString())).use{c->buildList{while(c.moveToNext())add(Report(c.getString(0),c.getLong(1),c.getString(2),c.getString(3),c.getLong(4),c.getString(5),JSONObject(c.getString(6)),c.getString(7)))}}
-    fun acknowledge(planId:String,through:Long){writableDatabase.execSQL("UPDATE report SET acknowledged=1 WHERE plan_id=? AND device_sequence<=?",arrayOf(planId,through))}
+
+    /** A snapshot gets a sequence exactly once and cannot replace a report in flight. */
+    fun enqueueDiagnostic(planId: String, payload: JSONObject, observedAt: String): Boolean {
+        if (payload.toString().toByteArray().size > 16 * 1024) return false
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val row = get(planId) ?: return false
+            if (payload.optLong("revision") != row.revision) return false
+            val pending = db.rawQuery(
+                "SELECT 1 FROM report WHERE plan_id=? AND kind='diagnostic' AND acknowledged=0 LIMIT 1",
+                arrayOf(planId)
+            ).use { it.moveToFirst() }
+            if (pending) return false
+            appendReport(db, planId, row.grantId, "diagnostic", row.revision, row.hash, payload, observedAt)
+            db.setTransactionSuccessful()
+            return true
+        } finally { db.endTransaction() }
+    }
+
+    fun acknowledge(planId: String, through: Long) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            db.execSQL("UPDATE report SET acknowledged=1 WHERE plan_id=? AND device_sequence<=?", arrayOf(planId, through))
+            db.execSQL("""DELETE FROM report WHERE plan_id=? AND kind='diagnostic' AND acknowledged=1
+                AND device_sequence < (SELECT MAX(device_sequence) FROM report WHERE plan_id=? AND kind='diagnostic' AND acknowledged=1)""",
+                arrayOf(planId, planId))
+            db.setTransactionSuccessful()
+        } finally { db.endTransaction() }
+    }
     private fun appendReport(db:SQLiteDatabase,planId:String,grantId:String,kind:String,revision:Long,hash:String,payload:JSONObject,observedAt:String){db.execSQL("UPDATE plan SET sequence=sequence+1 WHERE plan_id=?",arrayOf(planId));val sequence=db.rawQuery("SELECT sequence FROM plan WHERE plan_id=?",arrayOf(planId)).use{it.moveToFirst();it.getLong(0)};db.execSQL("INSERT INTO report(plan_id,device_sequence,grant_id,kind,revision,definition_hash,payload_json,observed_at) VALUES(?,?,?,?,?,?,?,?)",arrayOf(planId,sequence,grantId,kind,revision,hash,payload.toString(),observedAt))}
 
-    private fun cursorJson(c:ContextCursor)=JSONObject().put("stage",c.stageOrdinal).put("closed",JSONArray(c.closedOccurrenceIds.toList())).put("activated_at",c.activationEpochMs).put("activated_elapsed",c.activationElapsedMs).put("generation",c.generation).put("boot_id",c.bootId).put("state",c.state.name).put("gap",c.gapReason).put("consumed",c.consumed)
-    private fun cursorFromJson(o:JSONObject):ContextCursor{val a=o.optJSONArray("closed")?:JSONArray();return ContextCursor(o.getInt("stage"),(0 until a.length()).map{a.getString(it)}.toSet(),o.getLong("activated_at"),o.getLong("activated_elapsed"),o.getLong("generation"),o.getString("boot_id"),ContextState.valueOf(o.getString("state")),o.optString("gap").takeUnless{it=="null"||it.isEmpty()},o.optBoolean("consumed"))}
+    private fun cursorJson(c: ContextCursor) = JSONObject()
+        .put("stage", c.stageOrdinal).put("closed", JSONArray(c.closedOccurrenceIds.toList()))
+        .put("activated_at", c.activationEpochMs).put("activated_elapsed", c.activationElapsedMs)
+        .put("generation", c.generation).put("boot_id", c.bootId).put("state", c.state.name)
+        .put("gap", c.gapReason).put("consumed", c.consumed).put("active_occurrence", c.activeOccurrenceId)
+        .put("place_policy_version", c.placePolicyVersion).put("active_occurrence_ends_at", c.activeOccurrenceEndsAtMs)
+        .put("place_origin", c.placeOrigin?.let { origin ->
+            JSONObject().put("hash", origin.definitionHash).put("revision", origin.desiredRevision)
+                .put("stage", origin.stageId).put("occurrence", origin.occurrenceId)
+                .put("generation", origin.generation).put("boot_id", origin.bootId)
+                .put("first_elapsed", origin.firstElapsedMs).put("last_elapsed", origin.lastElapsedMs)
+        })
+
+    private fun cursorFromJson(json: JSONObject): ContextCursor {
+        val closed = json.optJSONArray("closed") ?: JSONArray()
+        val origin = json.optJSONObject("place_origin")?.let { row ->
+            ContextPlaceOrigin(row.getString("hash"), row.getLong("revision"), row.getString("stage"),
+                row.getString("occurrence"), row.getLong("generation"), row.getString("boot_id"),
+                row.getLong("first_elapsed"), row.getLong("last_elapsed"))
+        }
+        return ContextCursor(json.getInt("stage"), (0 until closed.length()).map { closed.getString(it) }.toSet(),
+            json.getLong("activated_at"), json.getLong("activated_elapsed"), json.getLong("generation"),
+            json.getString("boot_id"), ContextState.valueOf(json.getString("state")),
+            json.optString("gap").takeUnless { it == "null" || it.isEmpty() }, json.optBoolean("consumed"),
+            json.optString("active_occurrence").takeUnless { it == "null" || it.isEmpty() }, origin,
+            json.optInt("place_policy_version"), json.optLong("active_occurrence_ends_at").takeIf { json.has("active_occurrence_ends_at") })
+    }
 }

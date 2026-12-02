@@ -6,8 +6,8 @@ const REGISTRATION = ["off", "requested", "registered", "failed"] as const;
 const ACTIVITIES = ["WALKING", "ON_FOOT", "STILL", "RUNNING", "IN_VEHICLE", "UNKNOWN"] as const;
 const TRANSITIONS = ["WALKING_ENTER", "WALKING_EXIT", "STILL_ENTER", "STILL_EXIT", "RUNNING_ENTER", "RUNNING_EXIT", "IN_VEHICLE_ENTER", "IN_VEHICLE_EXIT"] as const;
 const REJECTIONS = ["duplicate", "conflict", "stale", "future", "wrong_generation", "wrong_boot", "wrong_stage", "before_activation", "outside_window", "inactive", "invalid_sample"] as const;
-const DECISIONS = ["walking_longer", "steps_more", "no_recent_data", "conflicting_evidence", "negative_evidence", "waiting_window", "completed", "paused", "sensing_off", "permission_missing", "registration_failed", "registration_pending", "verifying", "gap", "ready", "exhausted", "canceled", "test_active", "test_succeeded", "test_expired", "release_disabled", "alarm_access_missing", "place_calibration_required"] as const;
-const BOOLEAN_KEYS = ["context_output_enabled", "context_walking_output_enabled", "context_first_walking_supported", "context_place_crossing_supported", "context_place_output_enabled"] as const;
+const DECISIONS = ["walking_longer", "steps_more", "no_recent_data", "conflicting_evidence", "negative_evidence", "waiting_window", "completed", "paused", "sensing_off", "permission_missing", "registration_failed", "registration_pending", "verifying", "gap", "ready", "exhausted", "canceled", "test_active", "test_succeeded", "test_expired", "release_disabled", "alarm_access_missing", "place_calibration_required", "waiting_for_origin", "waiting_for_destination", "confirming_destination", "qualified", "location_stale", "provider_unavailable"] as const;
+const BOOLEAN_KEYS = ["context_output_enabled", "context_walking_output_enabled", "context_first_walking_supported", "context_place_crossing_supported", "context_place_windows_supported", "context_place_output_enabled", "context_daily_arrival_fallback_v1"] as const;
 const SERVICE = ["off", "requested", "running", "failed"] as const;
 const STEP_REJECTIONS = ["duplicate", "stale", "future", "wrong_generation", "wrong_boot", "invalid_sample"] as const;
 
@@ -59,7 +59,9 @@ export interface ContextDiagnosticFields {
   context_walking_output_enabled?: boolean;
   context_first_walking_supported?: boolean;
   context_place_crossing_supported?: boolean;
+  context_place_windows_supported?: boolean;
   context_place_output_enabled?: boolean;
+  context_daily_arrival_fallback_v1?: boolean;
   context_step_sensing?: ContextStepSensing;
   context_diagnostics: ContextDiagnosticSnapshot[];
   context_diagnostics_total: number;

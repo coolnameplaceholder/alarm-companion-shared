@@ -1,11 +1,13 @@
 package com.openai.alarmcompanion.reconcile
 
+import com.openai.alarmcompanion.core.DailyCycleAlarm
 import com.openai.alarmcompanion.core.context.*
 import org.json.JSONArray
 import org.json.JSONObject
 import java.time.LocalDate
 import java.time.LocalTime
 import java.time.ZoneId
+import java.util.UUID
 
 /** Strict v1 boundary; raw definition bytes remain in the store for hash identity. */
 object ConditionalProtocol {
@@ -47,7 +49,7 @@ object ConditionalProtocol {
                         require(recurrence.interval in 1..52 && weekdays.all{it in 1..7})
                         val dst=w.getJSONObject("dst")
                         require(dst.getString("gap")=="skip_occurrence" && dst.getString("overlap")=="earlier_offset")
-                        ContextWindows.Recurring(LocalDate.parse(w.getString("start_date")),LocalTime.parse(w.getString("start")),LocalTime.parse(w.getString("end")),recurrence,w.optInt("max_occurrences").takeIf{w.has("max_occurrences")},w.optString("end_date").takeIf{it.isNotEmpty()}?.let(LocalDate::parse))
+                        ContextWindows.Recurring(LocalDate.parse(w.getString("start_date")),LocalTime.parse(w.getString("start")),LocalTime.parse(w.getString("end")),recurrence,w.optInt("max_occurrences").takeIf{w.has("max_occurrences")},w.optString("end_date").takeIf{it.isNotEmpty()&&it!="null"}?.let(LocalDate::parse))
                     }
                     else -> error("unsupported_window")
                 }
@@ -70,7 +72,24 @@ object ConditionalProtocol {
             }
             val deliveryObject=definition.optJSONObject("delivery")
             val delivery=when { deliveryObject?.optBoolean("calendar_only")==true -> "calendar_only"; deliveryObject?.optString("alert_policy")=="urgent" -> "high"; deliveryObject?.optString("alert_policy")=="gentle" -> "low"; deliveryObject?.optString("alert_policy")=="none" -> "calendar_only"; else -> deliveryObject?.optString("urgency","no_urgency")?:"no_urgency" }
-            val plan=ContextPlan(row.getString("plan_id"),row.getLong("desired_revision"),row.getString("definition_hash"),row.getString("grant_id"),row.getString("device_id"),definition.getString("label"),if(definition.has("notes")&&!definition.isNull("notes")) definition.getString("notes") else null,timezone,delivery,stages,row.optBoolean("canceled",false),if(definition.has("note_title")&&!definition.isNull("note_title"))definition.getString("note_title")else null,definition.optString("notes_preview","body"))
+            val id = row.getString("plan_id")
+            val daily = definition.optJSONObject("daily_cycle")?.let { cycle ->
+                val stage = stages.single()
+                require(mode == "live" && delivery == "no_urgency" && stage.condition.kind == ContextKind.PLACE_ENTER &&
+                    !stage.condition.allowAlreadyInside && stage.windows is ContextWindows.Once)
+                val whenInZone = stage.windows.occurrences(ZoneId.of(timezone),0).single()
+                val marker = dailyAlarmMarker(cycle)
+                val alarmId = cycle.getString("alarm_id")
+                val alarmRevision = cycle.getLong("alarm_revision")
+                val start = cycle.getLong("window_start_epoch_ms")
+                require(cycle.keys().asSequence().toSet() == setOf("routine_id","cycle_date","window_start_epoch_ms",
+                    "cutoff_epoch_ms","alarm_id","alarm_revision"))
+                require(alarmId == ContextIdentity.activationId(id) && alarmRevision > 0 &&
+                    marker.cycleDate == whenInZone.id && start == whenInZone.startsAtMs && marker.cutoffAtEpochMs == whenInZone.endsAtMs)
+                ContextDailyCycle(marker,start,alarmId,alarmRevision)
+            }
+            require(!definition.has("daily_cycle") || daily != null)
+            val plan=ContextPlan(id,row.getLong("desired_revision"),row.getString("definition_hash"),row.getString("grant_id"),row.getString("device_id"),definition.getString("label"),if(definition.has("notes")&&!definition.isNull("notes")) definition.getString("notes") else null,timezone,delivery,stages,row.optBoolean("canceled",false),if(definition.has("note_title")&&!definition.isNull("note_title"))definition.getString("note_title")else null,definition.optString("notes_preview","body"),daily)
             // Resolve once-boundary errors before accepting a definition.
             plan.stages.forEach { if(it.windows is ContextWindows.Once) it.windows.occurrences(ZoneId.of(timezone),0) }
             Desired(plan,raw,mode,row.optBoolean("consumed",false))
@@ -83,6 +102,26 @@ object ConditionalProtocol {
         require(raw.matches(Regex("[+-]\\d\\d:\\d\\d")))
         val sign=if(raw[0]=='-')-1 else 1
         return sign*(raw.substring(1,3).toInt()*3600+raw.substring(4,6).toInt()*60)
+    }
+
+    internal fun dailyAlarmMarker(raw: JSONObject): DailyCycleAlarm {
+        val routine = raw.getString("routine_id")
+        require(UUID.fromString(routine).toString() == routine)
+        val date = raw.getString("cycle_date")
+        require(LocalDate.parse(date).toString() == date)
+        val cutoff = raw.getLong("cutoff_epoch_ms")
+        require(cutoff > 0)
+        return DailyCycleAlarm(routine,date,cutoff)
+    }
+
+    /** Preserve causal order while leaving space under the authenticated 32 KiB request limit. */
+    fun boundedReportBatch(reports:List<com.openai.alarmcompanion.data.SqliteConditionalStore.Report>):List<com.openai.alarmcompanion.data.SqliteConditionalStore.Report> {
+        val batch=mutableListOf<com.openai.alarmcompanion.data.SqliteConditionalStore.Report>()
+        for(report in reports){
+            if(reportBody(batch+report).toByteArray(Charsets.UTF_8).size>24_576)break
+            batch.add(report)
+        }
+        return batch
     }
 
     fun reportBody(reports:List<com.openai.alarmcompanion.data.SqliteConditionalStore.Report>):String = JSONObject().put("version","1").put("events",JSONArray().also{a->reports.forEach{r->a.put(JSONObject().put("plan_id",r.planId).put("grant_id",r.grantId).put("device_sequence",r.sequence).put("kind",r.kind).put("revision",r.revision).put("definition_hash",r.hash).put("payload",r.payload).put("observed_at",r.observedAt))}}).toString()

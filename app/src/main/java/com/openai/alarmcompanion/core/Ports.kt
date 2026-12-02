@@ -23,6 +23,15 @@ interface AlarmStore {
     ): Boolean
     fun persistCancel(command: CancelAlarmCommand, nowEpochMs: Long): CancelPersistResult
     fun markFiredIfCurrent(alarmId: String, revision: Long, nowEpochMs: Long): FireDecision
+    fun markScheduledFireIfCurrent(alarmId: String, revision: Long, nowEpochMs: Long, expectedAt: Long?): FireDecision =
+        markFiredIfCurrent(alarmId, revision, nowEpochMs)
+    fun markDailyArrivalFiredIfCurrent(alarmId: String, revision: Long, nowEpochMs: Long, expectedAt: Long): FireDecision =
+        FireDecision.REJECT_STATE
+    fun dailyAlarm(alarmId: String, revision: Long): DailyAlarmCheckpoint? = null
+    fun qualifyDailyArrival(alarmId: String, revision: Long, cycle: DailyCycleAlarm, qualifiedAt: Long, earlyFireAt: Long): DailyAlarmCheckpoint? = null
+    fun suppressDailyAlarm(alarmId: String, revision: Long, cycle: DailyCycleAlarm) = Unit
+    fun pendingDailyArrivalIds(): List<String> = emptyList()
+    fun invalidatePendingDailyArrival(alarmId: String): Boolean = false
     fun markOutputStartedIfCurrent(
         alarmId: String,
         revision: Long,

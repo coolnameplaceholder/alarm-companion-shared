@@ -54,7 +54,7 @@ test('place_exit has a strict any-travel-mode condition contract and no already-
   for (const condition of [{kind: 'place_exit'}, {kind: 'place_exit', place: ''}]) {
     assert.throws(() => validateConditionalDefinition({...definition(), stages: [{...definition().stages[0], condition}]}), /invalid_text/);
   }
-  for (const key of ['allow_already_inside', 'activity', 'travel_role', 'place_revision', 'property']) {
+  for (const key of ['allow_already_inside', 'activity', 'travel_role', 'property']) {
     assert.throws(() => validateConditionalDefinition({...definition(), stages: [{...definition().stages[0], condition: {kind: 'place_exit', place: 'house', [key]: false}}]}), /unknown_field/);
   }
 });
@@ -88,9 +88,9 @@ test('new live place crossings require fresh exact support from their designated
       phoneHealth(env, metadata);
       for (const kind of ['place_enter', 'place_exit']) await assert.rejects(createConditional(env, crypto.randomUUID(), definition(kind), DEVICE), /device_update_required/);
     }
-    for (const age of [15 * 60_000 + 1000, -5 * 60_000 - 1000]) {
+    for (const age of [-5 * 60_000 - 1000]) {
       phoneHealth(env, {context_place_crossing_supported: true}, age);
-      await assert.rejects(createConditional(env, crypto.randomUUID(), definition(), DEVICE), /device_update_required/);
+      await assert.rejects(createConditional(env, crypto.randomUUID(), definition(), DEVICE), /device_capability_unknown_sync_required/);
     }
     const otherDevice = crypto.randomUUID();
     env.sqlite.prepare('INSERT INTO devices(key_id,secret_b64,created_at) VALUES(?,?,?)').run(otherDevice, '', 1);
@@ -152,7 +152,7 @@ test('allowlisted House/Cabin enter and exit pin versions, preserve delivery and
   } finally {env.sqlite.close();}
 });
 
-test('place gate blocks compound, already-inside, unlisted and timed plans on create/update/trigger; gate closure permits cancellation tombstones', async () => {
+test('place gate blocks compound, already-inside, unlisted plans on create/update/trigger; gate closure permits cancellation tombstones', async () => {
   const env = await environment();
   try {
     const simple = definition().stages[0]!, expires_at = new Date(Date.now() + 60_000).toISOString();
@@ -162,9 +162,7 @@ test('place gate blocks compound, already-inside, unlisted and timed plans on cr
       [{...simple, condition: {kind: 'place_and_walking', place: 'house', activity: 'WALKING'}}],
       [{...simple, condition: {kind: 'property_departure_vehicle', property: 'house'}}],
       [{...simple, condition: {kind: 'place_exit', place: 'other'}}],
-      [{...simple, windows: {kind: 'once', date: '2026-11-14', start: '00:00', end: '01:00'}}],
-      [{...simple, windows: {kind: 'recurring', start_date: '2026-11-14', start: '00:00', end: '01:00', recurrence: {kind: 'daily'}}}],
-      [{...simple, expires_at}, {...simple, stage_id: 'another'}],
+                  [{...simple, expires_at}, {...simple, stage_id: 'another'}],
     ];
     for (const stages of variants) {
       await assert.rejects(createConditional(env, crypto.randomUUID(), {...definition(), stages}, DEVICE), /context_output_release_required/);
@@ -243,4 +241,66 @@ test('place revision downgrade blocks active live commits while retaining immuta
     assert.equal((await getConditional(env, waiting.plan_id)).consumed, true);
     assert.equal(count(env, 'alarms'), 2); assert.equal(count(env, 'alarm_commands'), 1);
   } finally {env.sqlite.close();}
+});
+
+test('stale supported health permits queued crossings, while new windows require explicit phone support', async()=>{
+  const env=await environment();
+  try {
+    phoneHealth(env,{context_place_crossing_supported:true},24*3600_000);
+    const d=definition('place_enter','cabin');const request=crypto.randomUUID();
+    const p=await createConditional(env,request,d,DEVICE);
+    assert.equal((await getConditional(env,p.plan_id)).status.state,'pending_synchronization');
+    assert.equal((await getConditional(env,p.plan_id)).status.observation_stale,true);
+    assert.equal((await createConditional(env,request,d,DEVICE)).duplicate,true);
+    const timed={...d,stages:[{...d.stages[0],windows:{kind:'once',date:'2026-11-30',start:'06:00',end:'12:00'}}]};
+    await assert.rejects(createConditional(env,crypto.randomUUID(),timed,DEVICE),/device_place_windows_update_required/);
+    phoneHealth(env,{context_place_crossing_supported:true,context_place_windows_supported:true},24*3600_000);
+    await createConditional(env,crypto.randomUUID(),timed,DEVICE);
+  } finally {env.sqlite.close();}
+});
+
+test('MCP exposes nested schema and accepts all five place/window/delivery cases with safe replay and cancellation',async()=>{
+  const env=await environment();phoneHealth(env,{context_place_crossing_supported:true,context_place_windows_supported:true});
+  const server=createServer(env,{scopes:new Set([READ_SCOPE,WRITE_SCOPE])});
+  const client=new Client({name:'place-window-tests',version:'1'});
+  const [a,b]=InMemoryTransport.createLinkedPair();await server.connect(a);await client.connect(b);
+  try {
+    const schema=(await client.listTools()).tools.find(t=>t.name==='create_conditional_reminder')!.inputSchema;
+    for(const field of ['place_revision','allow_already_inside','start_offset','max_occurrences','recurring','calendar_only'])assert.ok(JSON.stringify(schema).includes(field));
+    const cases=[
+      ['place_enter','cabin',{kind:'always'},'no_urgency'],
+      ['place_enter','house',{kind:'once',date:'2026-11-30',start:'06:00',end:'12:00'},'no_urgency'],
+      ['place_exit','house',{kind:'always'},'high'],
+      ['place_exit','cabin',{kind:'once',date:'2026-11-30',start:'13:00',end:'17:00'},'no_urgency'],
+      ['place_enter','house',{kind:'recurring',start_date:'2026-11-30',start:'06:00',end:'12:00',recurrence:{kind:'daily'}},'no_urgency'],
+    ] as const;
+    for(const [kind,place,windows,urgency] of cases){
+      const args={request_id:crypto.randomUUID(),definition:{...definition(kind,place),label:'DISPOSABLE acceptance',delivery:{urgency},stages:[{stage_id:'cross',condition:{kind,place,place_revision:1},windows}]}};
+      const result=await client.callTool({name:'create_conditional_reminder',arguments:args});assert.notEqual(result.isError,true,JSON.stringify(result));
+      const p=result.structuredContent as unknown as Plan;
+      assert.equal((await getConditional(env,p.plan_id)).pending_phone_apply,true);
+      await ingestConditionalReports(env,DEVICE,{version:'1',events:[applied(p)]});
+      assert.equal((await getConditional(env,p.plan_id)).pending_phone_apply,false);
+      const replay=await client.callTool({name:'create_conditional_reminder',arguments:args});assert.equal(replay.structuredContent?.duplicate,true);
+      const canceled=await updateConditional(env,crypto.randomUUID(),p.plan_id,1,{},true);
+      await ingestConditionalReports(env,DEVICE,{version:'1',events:[report(canceled,2,'applied',{canceled:true,mode:'live'})]});
+      assert.equal((await getConditional(env,p.plan_id)).status.state,'canceled');
+    }
+    assert.equal(count(env,'alarms'),0);
+    await assert.rejects(createConditional(env,crypto.randomUUID(),{...definition(),stages:[{...definition().stages[0],condition:{kind:'place_exit',place:HOUSE,place_revision:99}}]},DEVICE),/place_revision_conflict/);
+  }finally{await client.close();await server.close();env.sqlite.close();}
+});
+
+
+test('status reads the journal envelope and never calls expiry or waiting a trigger',async()=>{
+ const env=await environment();
+ try {
+  const p=await createConditional(env,crypto.randomUUID(),definition(),DEVICE);
+  await ingestConditionalReports(env,DEVICE,{version:'1',events:[applied(p)]});
+  let sequence=1;
+  for(const [state,expected] of [['wait_window','waiting_window'],['eligible','sensing_unverified'],['unavailable','unavailable'],['exhausted','expired']]){
+   await ingestConditionalReports(env,DEVICE,{version:'1',events:[report(p,++sequence,'stage',{stage_ordinal:state==='exhausted'?1:0,state})]});
+   assert.equal((await getConditional(env,p.plan_id)).status.state,expected);
+  }
+ }finally{env.sqlite.close();}
 });

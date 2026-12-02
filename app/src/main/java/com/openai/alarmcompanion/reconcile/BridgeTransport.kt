@@ -20,6 +20,7 @@ interface BridgeTransport {
     fun fetchActivity(query: Map<String, String>): String = throw BridgeTransportException("unsupported_activity", "Activity requires a compatible bridge")
     fun fetchActivityStats(query: Map<String, String>): String = throw BridgeTransportException("unsupported_activity_stats", "Stats require a compatible bridge")
     fun fetchConditionalDesired(cursor: String? = null): String = throw BridgeTransportException("unsupported_conditional", "Context rules require a compatible bridge")
+    fun fetchConditional(planId: String): String = throw BridgeTransportException("unsupported_conditional", "Context rules require a compatible bridge")
     fun uploadConditionalReports(body: String): String = throw BridgeTransportException("unsupported_conditional", "Context reports require a compatible bridge")
     fun mutateConditional(operation: String, body: String): String = throw BridgeTransportException("unsupported_conditional", "Context editing requires a compatible bridge")
     fun fetchPlaces(): String = throw BridgeTransportException("unsupported_places", "Places require a compatible bridge")
@@ -219,7 +220,8 @@ class HttpUrlConnectionBridgeTransport(
     private val config: DeviceBridgeConfig,
     private val signer: DeviceRequestSigner = DeviceRequestSigner(config),
     private val connectTimeoutMs: Int = 10_000,
-    private val readTimeoutMs: Int = 15_000
+    private val readTimeoutMs: Int = 15_000,
+    private val capacityObservation: ((String) -> Unit)? = null
 ) : BridgeTransport {
 
     private val baseUri: URI = validateBaseUrl(config.baseUrl)
@@ -228,7 +230,17 @@ class HttpUrlConnectionBridgeTransport(
     }
     override fun fetchActivity(query: Map<String, String>): String = execute("GET", queryPath("/v1/device/activity", query), "")
     override fun fetchActivityStats(query: Map<String, String>): String = execute("GET", queryPath("/v1/device/stats", query), "")
-    override fun fetchConditionalDesired(cursor: String?): String = execute("GET", queryPath("/v1/device/conditional-desired", cursor?.let { mapOf("cursor" to it) } ?: emptyMap()), "")
+    override fun fetchConditionalDesired(cursor: String?): String {
+        val query = cursor?.let { mapOf("cursor" to it) }.orEmpty()
+        return try {
+            execute("GET", queryPath("/v1/device/conditional-desired", query + ("daily_arrival_fallback_v1" to "1")), "")
+        } catch (e: BridgeTransportException) {
+            if (e.code != "http_400" || e.message?.contains("invalid_conditional_cursor") != true) throw e
+            execute("GET", queryPath("/v1/device/conditional-desired", query), "")
+        }
+    }
+    override fun fetchConditional(planId: String): String =
+        execute("GET", queryPath("/v1/device/conditional", mapOf("plan_id" to planId)), "")
     override fun uploadConditionalReports(body: String): String = execute("POST", "/v1/device/conditional-reports", body)
     override fun mutateConditional(operation: String, body: String): String {
         require(operation in setOf("create", "update", "cancel")) { "invalid_conditional_operation" }
@@ -239,7 +251,7 @@ class HttpUrlConnectionBridgeTransport(
 
 
     override fun fetchDesired(): List<DesiredAlarmSnapshot> {
-        val response = execute("GET", "/v1/device/desired", "")
+        val response = execute("GET", "/v1/device/desired?daily_arrival_fallback_v1=1", "")
         return parseDesiredResponse(response)
     }
 
@@ -505,6 +517,8 @@ class HttpUrlConnectionBridgeTransport(
         }
         try {
             connection.requestMethod = signed.method
+            val desired = pathAndQuery.substringBefore('?') == "/v1/device/desired"
+            if (desired && capacityObservation != null) connection.setRequestProperty("X-Alarm-Capacity-Client","1")
             connection.connectTimeout = connectTimeoutMs
             connection.readTimeout = readTimeoutMs
             connection.useCaches = false
@@ -521,6 +535,9 @@ class HttpUrlConnectionBridgeTransport(
             val status = connection.responseCode
             val stream = if (status in 200..299) connection.inputStream else connection.errorStream
             val responseBody = stream?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() } ?: ""
+            val capacity = connection.getHeaderField("X-Alarm-Capacity")
+            if (capacity != null && ((desired && status == 200) || (status == 503 && capacity in setOf("blocked","blocked-known"))))
+                runCatching { capacityObservation?.invoke(capacity) }
             if (status !in 200..299) {
                 throw BridgeTransportException("http_$status", responseBody.take(1000).ifBlank { "Bridge returned HTTP $status" })
             }
@@ -709,6 +726,8 @@ class HttpUrlConnectionBridgeTransport(
                 "context_walking_output_enabled" to (report.contextWalkingOutputEnabled?.let(::ProtocolJsonBoolean) ?: ProtocolJsonNull),
                 "context_first_walking_supported" to (report.contextFirstWalkingSupported?.let(::ProtocolJsonBoolean) ?: ProtocolJsonNull),
                 "context_place_crossing_supported" to (report.contextPlaceCrossingSupported?.let(::ProtocolJsonBoolean) ?: ProtocolJsonNull),
+                "context_place_windows_supported" to (report.contextPlaceWindowsSupported?.let(::ProtocolJsonBoolean) ?: ProtocolJsonNull),
+                "context_daily_arrival_fallback_v1" to (report.contextDailyArrivalFallbackSupported?.let(::ProtocolJsonBoolean) ?: ProtocolJsonNull),
                 "context_place_output_enabled" to (report.contextPlaceOutputEnabled?.let(::ProtocolJsonBoolean) ?: ProtocolJsonNull),
                 "context_step_sensing" to (report.contextStepSensing?.let{raw->
                     val value=StrictProtocolJson.parse(raw) as? ProtocolJsonObject ?: throw ProtocolJsonException("Invalid step sensing")
@@ -752,6 +771,8 @@ class HttpUrlConnectionBridgeTransport(
                 if(report.contextWalkingOutputEnabled==null)remove("context_walking_output_enabled")
                 if(report.contextFirstWalkingSupported==null)remove("context_first_walking_supported")
                 if(report.contextPlaceCrossingSupported==null)remove("context_place_crossing_supported")
+                if(report.contextPlaceWindowsSupported==null)remove("context_place_windows_supported")
+                if(report.contextDailyArrivalFallbackSupported==null)remove("context_daily_arrival_fallback_v1")
                 if(report.contextPlaceOutputEnabled==null)remove("context_place_output_enabled")
                 if(report.contextStepSensing==null)remove("context_step_sensing")
             })

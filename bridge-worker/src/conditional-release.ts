@@ -23,8 +23,8 @@ export function conditionalLiveAllowed(env: Partial<Env>, definition: Record<str
   if (env.CONDITIONAL_LIVE_ENABLED === 'true') return true;
   if (!Array.isArray(definition.stages) || definition.stages.length !== 1) return false;
   const stage = definition.stages[0] as { condition?: { kind?: string; activity?: string; place?: string; place_revision?: number; allow_already_inside?: boolean }; windows?: { kind?: string } };
-  if (stage.windows?.kind !== 'always') return false;
-  if (env.CONDITIONAL_WALKING_LIVE_ENABLED === 'true' && ['sustained_activity', 'walking_start'].includes(stage.condition?.kind ?? '') && stage.condition?.activity === 'WALKING') return true;
+  if (!['always', 'once', 'recurring'].includes(stage.windows?.kind ?? '')) return false;
+  if (stage.windows?.kind === 'always' && env.CONDITIONAL_WALKING_LIVE_ENABLED === 'true' && ['sustained_activity', 'walking_start'].includes(stage.condition?.kind ?? '') && stage.condition?.activity === 'WALKING') return true;
   const condition = stage.condition;
   return ['place_enter', 'place_exit'].includes(condition?.kind ?? '') && (condition?.allow_already_inside === undefined || condition.allow_already_inside === false) &&
     typeof condition?.place === 'string' && UUID.test(condition.place) && Number.isSafeInteger(condition.place_revision) && Number(condition.place_revision) > 0 &&

@@ -41,7 +41,8 @@ class ContextPlansActivity : Activity() {
     private fun dp(value: Int) = (value * resources.displayMetrics.density).toInt()
     private fun text(value: String, size: Float = 15f) = TextView(this).apply { text = value; textSize = size; setPadding(0, dp(6), 0, dp(4)) }
     private fun button(value: String, action: () -> Unit) = Button(this).apply { text = value; isAllCaps = false; minHeight = dp(48); setOnClickListener { action() } }
-    private fun identity() = ConditionalRuntime.store(this).all().joinToString("|") { "${it.planId}:${it.revision}:${it.consumed}:${it.canceled}:${it.cursor.stageOrdinal}:${it.cursor.state}" }
+    private fun visiblePlans() = ContextRoutinePresentation.visible(ConditionalRuntime.store(this).all(), System.currentTimeMillis())
+    private fun identity() = visiblePlans().joinToString("|") { "${it.planId}:${it.revision}:${it.consumed}:${it.canceled}:${it.cursor.stageOrdinal}:${it.cursor.state}" }
     private fun render() {
         renderedIdentity = identity(); cards.clear()
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(16), dp(20), dp(20)) }
@@ -53,15 +54,20 @@ class ContextPlansActivity : Activity() {
         root.addView(button("Saved places and sensing") { startActivity(Intent(this, ContextPlacesActivity::class.java)) })
         val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         root.addView(ScrollView(this).apply { addView(list) }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
-        val plans = ConditionalRuntime.store(this).all()
+        val plans = visiblePlans()
         val places = ConditionalRuntime.store(this).places().distinctBy { it.getString("place_id") }
         if (plans.isEmpty()) list.addView(text("Choose “Remind me when…” to wait for walking, an arrival, or another condition."))
         for (row in plans) {
+            val cycle = ContextRoutinePresentation.cycle(row)
             val definition = runCatching { JSONObject(row.definitionJson) }.getOrNull()
             val stage = definition?.optJSONArray("stages")?.optJSONObject(row.cursor.stageOrdinal)
             val card = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(16), 0, dp(20)) }
             card.addView(text(definition?.optString("label")?.takeIf(String::isNotBlank) ?: "Waiting reminder", 21f))
             card.addView(text("Waiting for: ${ContextConsumerModels.waitingFor(stage, places)}", 17f))
+            if (cycle != null) {
+                card.addView(text(ContextRoutinePresentation.window(row)))
+                card.addView(text("First arrival, or at the cutoff if no arrival has fired. One reminder per day; snoozing remains available."))
+            }
             card.addView(text(if (row.mode == "live") "Alarm · ${when (definition?.optJSONObject("delivery")?.optString("alert_policy")) {
                 "urgent" -> "High"; "gentle" -> "Low"; "none" -> "Calendar only"
                 else -> when (definition?.optJSONObject("delivery")?.optString("urgency")) { "high" -> "High"; "low" -> "Low"; else -> "Vibration" }
@@ -69,7 +75,10 @@ class ContextPlansActivity : Activity() {
             val status = text(""); val observation = text(""); val progress = text(""); val outcome = text("")
             card.addView(status); card.addView(observation); card.addView(progress); card.addView(outcome)
             var test: Button? = null; var pause: Button? = null; var retry: Button? = null
-            if (!row.consumed && !row.canceled) {
+            if (cycle != null && !row.canceled) {
+                card.addView(button("Why hasn’t this triggered?") { explain(row.planId) })
+                card.addView(button("Cancel daily reminder") { cancel(cycle.routineId, null) })
+            } else if (!row.consumed && !row.canceled) {
                 test = button("Test this condition") {
                     if (!ContextConditionTest.start(this, row.planId)) {
                         val diagnostic = ContextDiagnostics.view(this, row.planId)
@@ -107,6 +116,26 @@ class ContextPlansActivity : Activity() {
             card.status.text = if (snapshot.testing) "Condition test active · Vibration only" else if (snapshot.ready) "Ready ✓" else snapshot.status
             card.observation.text = "Last observation:\n${snapshot.lastObservation}"
             card.progress.text = listOf(snapshot.progress, snapshot.explanation).filter(String::isNotBlank).distinct().joinToString("\n")
+            ConditionalRuntime.store(this).get(planId)?.let { row ->
+                ContextRoutinePresentation.cycle(row)?.let { cycle ->
+                    val alarm = ServiceLocator.store(this).getAlarm(cycle.alarmId)
+                    val fired = ServiceLocator.store(this).dailyAlarm(cycle.alarmId, cycle.alarmRevision)?.firstFiredAtEpochMs != null
+                    card.status.text = when {
+                        row.canceled -> "Daily reminder canceled"
+                        fired -> "This day’s reminder has fired"
+                        row.consumed -> "Arrival detected · delivery pending"
+                        else -> "Waiting for the first arrival"
+                    }
+                    card.progress.text = if (fired) "No second alert at this day’s cutoff. The routine repeats tomorrow." else
+                        "Cutoff: ${ContextRoutinePresentation.cutoff(row)}\n" + when (alarm?.state) {
+                            com.openai.alarmcompanion.core.AlarmState.ARMED -> "Cutoff is scheduled on this phone. ${snapshot.explanation}"
+                            com.openai.alarmcompanion.core.AlarmState.DEFERRED -> "Cutoff will arm within the phone’s scheduling horizon."
+                            com.openai.alarmcompanion.core.AlarmState.ERROR -> "Cutoff scheduling needs attention. Check Diagnostics / Setup."
+                            com.openai.alarmcompanion.core.AlarmState.CANCELED -> "Cutoff canceled. Waiting for the routine to finish syncing."
+                            else -> "Cutoff scheduling is pending. Keep this phone connected until it finishes syncing."
+                        }
+                }
+            }
             card.outcome.visibility = if (snapshot.testOutcome.isNullOrBlank()) View.GONE else View.VISIBLE
             card.outcome.text = snapshot.testOutcome?.let { outcome ->
                 val prefix = "Condition detected · "
@@ -185,12 +214,16 @@ class ContextPlansActivity : Activity() {
         )+stepLines+testLines
         AlertDialog.Builder(this).setTitle("Condition diagnostics").setMessage(lines.joinToString("\n\n")).setPositiveButton("Done", null).show()
     }
-    private fun cancel(planId: String, revision: Long) {
-        AlertDialog.Builder(this).setMessage("Cancel this waiting reminder?").setNegativeButton("Keep", null).setPositiveButton("Cancel reminder") { _, _ ->
+    private fun cancel(planId: String, revision: Long?) {
+        AlertDialog.Builder(this).setMessage(if (revision == null) "Cancel this daily reminder, including its future cutoff alarms?" else "Cancel this waiting reminder?").setNegativeButton("Keep", null).setPositiveButton("Cancel reminder") { _, _ ->
             ContextConditionTest.cancel(this, planId)
-            val body = JSONObject().put("version", "1").put("request_id", UUID.randomUUID().toString()).put("plan_id", planId).put("expected_revision", revision).toString()
             executor.execute {
-                val result = runCatching { ServiceLocator.bridgeTransport(this)?.mutateConditional("cancel", body) ?: error("Pair this phone before canceling a reminder") }
+                val result = runCatching {
+                    val transport = ServiceLocator.bridgeTransport(this) ?: error("Pair this phone before canceling a reminder")
+                    val currentRevision = revision ?: JSONObject(transport.fetchConditional(planId)).getLong("desired_revision")
+                    val body = JSONObject().put("version", "1").put("request_id", UUID.randomUUID().toString()).put("plan_id", planId).put("expected_revision", currentRevision).toString()
+                    transport.mutateConditional("cancel", body)
+                }
                 runOnUiThread {
                     if (isFinishing || isDestroyed) {
                         if (result.isSuccess) ReconciliationRuntime.requestAsync(applicationContext, ReconcileTrigger.MANUAL)

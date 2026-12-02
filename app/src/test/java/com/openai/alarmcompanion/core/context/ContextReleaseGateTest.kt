@@ -42,7 +42,8 @@ class ContextReleaseGateTest {
             assertFalse(gate.allows(p.copy(stages=listOf(p.stages.single().copy(condition=p.stages.single().condition.copy(allowAlreadyInside=true))))))
             assertFalse(gate.allowsDefinition(d.replace("\"place\"", "\"allow_already_inside\":true,\"place\"")))
             assertFalse(gate.allowsDefinition(d.replace(id,"22222222-2222-4222-8222-222222222222")))
-            assertFalse(gate.allowsDefinition(d.replace("always","recurring")))
+            assertTrue(gate.allowsDefinition(d.replace("always","recurring")))
+            assertTrue(gate.allowsDefinition(d.replace("always","once")))
         }
         assertTrue(gate.allowsDefinition(raw))
         assertFalse(ContextReleaseGate(false,false).placeEnabled)

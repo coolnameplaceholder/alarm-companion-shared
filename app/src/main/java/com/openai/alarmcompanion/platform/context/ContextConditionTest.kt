@@ -28,7 +28,9 @@ object ContextConditionTest {
         val prepared=synchronized(this) {
         val store=ConditionalRuntime.store(c);val row=store.get(id)?:return false
         if(row.consumed||row.canceled||!ContextSensorRegistry.eligibleMode(row.mode,row.definitionJson))return false
-        val stage=runCatching{plan(row).stages[row.cursor.stageOrdinal]}.getOrNull()?:return false
+        val tested=runCatching{plan(row)}.getOrNull()?:return false
+        if(tested.dailyCycle!=null)return false
+        val stage=tested.stages.getOrNull(row.cursor.stageOrdinal)?:return false
         if(stage.condition.kind !in setOf(ContextKind.PLACE_ENTER,ContextKind.PLACE_EXIT) && !ContextSensorRegistry.hasActivityPermission(c))return false
         if(stage.condition.kind !in setOf(ContextKind.SUSTAINED_ACTIVITY,ContextKind.WALKING_START) && !ContextSensorRegistry.hasLocationPermission(c))return false
         store.tests().filter{it.second.optString("state")=="waiting"}.forEach{finish(c,it.first,"canceled")}

@@ -128,6 +128,6 @@ object ContextStepPipeline {
             if(testing)ContextConditionTest.acceptBatch(c,row.planId,listOf(evidence))else ConditionalRuntime.coordinator(c).acceptBatch(row.planId,listOf(evidence))
         }
         ContextSensorRegistry.reconcile(c)
-        ContextReceiptWake.enqueue(c,force=false)
+        // Routine observations travel with the next sync. State transitions wake it directly.
     }
 }

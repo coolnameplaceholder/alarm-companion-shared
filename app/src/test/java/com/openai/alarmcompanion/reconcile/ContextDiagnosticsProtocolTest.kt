@@ -26,8 +26,9 @@ class ContextDiagnosticsProtocolTest {
             false, false, false, null, null, true, false, false, 0, 0, null)
         val unknown = JSONObject(HttpUrlConnectionBridgeTransport.encodeHealth(legacy))
         assertFalse(unknown.has("context_output_enabled")); assertFalse(unknown.has("context_walking_output_enabled"))
-        val observed = JSONObject(HttpUrlConnectionBridgeTransport.encodeHealth(legacy.copy(contextOutputEnabled = false, contextWalkingOutputEnabled = true, contextPlaceCrossingSupported = true, contextPlaceOutputEnabled = true)))
+        val observed = JSONObject(HttpUrlConnectionBridgeTransport.encodeHealth(legacy.copy(contextOutputEnabled = false, contextWalkingOutputEnabled = true, contextPlaceCrossingSupported = true, contextPlaceWindowsSupported = true, contextPlaceOutputEnabled = true)))
         assertFalse(observed.getBoolean("context_output_enabled")); assertTrue(observed.getBoolean("context_walking_output_enabled"))
+        assertTrue(observed.getBoolean("context_place_windows_supported")); assertFalse(unknown.has("context_place_windows_supported"));
         assertTrue(observed.getBoolean("context_place_crossing_supported")); assertTrue(observed.getBoolean("context_place_output_enabled"))
         assertFalse(unknown.has("context_place_crossing_supported")); assertFalse(unknown.has("context_place_output_enabled"))
     }

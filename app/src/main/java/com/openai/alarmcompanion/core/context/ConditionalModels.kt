@@ -1,5 +1,6 @@
 package com.openai.alarmcompanion.core.context
 
+import com.openai.alarmcompanion.core.DailyCycleAlarm
 import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.time.Instant
@@ -11,6 +12,16 @@ enum class ContextActivity { WALKING, ON_FOOT, STILL, RUNNING, IN_VEHICLE, UNKNO
 enum class PlaceSide { INSIDE, OUTSIDE, UNKNOWN }
 enum class EvidenceKind { ACTIVITY, TRANSITION, STEP, PLACE, GAP }
 
+internal const val PLACE_OBSERVATION_POLICY_VERSION = 1
+internal const val PLACE_ORIGIN_MAX_AGE_MS = 86_400_000L
+
+internal val ContextKind.crossingDestination: PlaceSide?
+    get() = when (this) {
+        ContextKind.PLACE_ENTER -> PlaceSide.INSIDE
+        ContextKind.PLACE_EXIT -> PlaceSide.OUTSIDE
+        else -> null
+    }
+
 data class ContextCondition(
     val kind: ContextKind,
     val placeId: String? = null,
@@ -21,6 +32,13 @@ data class ContextCondition(
 )
 
 data class ContextStage(val id: String, val ordinal: Int, val windows: ContextWindows, val condition: ContextCondition)
+
+data class ContextDailyCycle(
+    val alarm: DailyCycleAlarm,
+    val windowStartEpochMs: Long,
+    val alarmId: String,
+    val alarmRevision: Long
+)
 
 data class ContextPlan(
     val id: String,
@@ -35,7 +53,8 @@ data class ContextPlan(
     val stages: List<ContextStage>,
     val canceled: Boolean = false,
     val noteTitle: String? = null,
-    val notesPreview: String = "body"
+    val notesPreview: String = "body",
+    val dailyCycle: ContextDailyCycle? = null
 ) {
     init {
         require(stages.size in 1..8 && stages.map { it.id }.distinct().size == stages.size)
@@ -80,7 +99,29 @@ data class ContextCursor(
     val bootId: String,
     val state: ContextState = ContextState.ARMING,
     val gapReason: String? = null,
-    val consumed: Boolean = false
+    val consumed: Boolean = false,
+    val activeOccurrenceId: String? = null,
+    val placeOrigin: ContextPlaceOrigin? = null,
+    val placePolicyVersion: Int = PLACE_OBSERVATION_POLICY_VERSION,
+    val activeOccurrenceEndsAtMs: Long? = null
+) {
+    fun hasFreshPlaceOrigin(nowElapsedMs: Long): Boolean =
+        state == ContextState.ELIGIBLE && !consumed && placeOrigin?.let {
+            it.occurrenceId == activeOccurrenceId && it.generation == generation && it.bootId == bootId &&
+                nowElapsedMs - it.lastElapsedMs in 0..PLACE_ORIGIN_MAX_AGE_MS
+        } == true
+}
+
+/** A confirmed origin carries no coordinates and does not qualify a destination fix by itself. */
+data class ContextPlaceOrigin(
+    val definitionHash: String,
+    val desiredRevision: Long,
+    val stageId: String,
+    val occurrenceId: String,
+    val generation: Long,
+    val bootId: String,
+    val firstElapsedMs: Long,
+    val lastElapsedMs: Long
 )
 
 data class ContextQualification(
@@ -91,7 +132,21 @@ data class ContextQualification(
     val summary: String
 )
 
-data class ContextReduction(val cursor: ContextCursor, val qualification: ContextQualification?, val nextWakeEpochMs: Long?, val evidence: List<ContextEvidence>, val walking: WalkingProgress? = null)
+data class ContextPlaceProgress(
+    val reason: String,
+    val seconds: Int = 0,
+    val goodSamples: Int = 0,
+    val lastElapsedMs: Long? = null
+)
+
+data class ContextReduction(
+    val cursor: ContextCursor,
+    val qualification: ContextQualification?,
+    val nextWakeEpochMs: Long?,
+    val evidence: List<ContextEvidence>,
+    val walking: WalkingProgress? = null,
+    val place: ContextPlaceProgress? = null
+)
 
 /** Fixed namespace; the same plan ID always maps to the same existing alarm ID. */
 object ContextIdentity {

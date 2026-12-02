@@ -1,6 +1,7 @@
 import type { Env } from "./types.ts";
 import {normalizePriority,validPriorityInput} from "./priority.ts";
 import {resolveDelivery,policyForLegacyMode,legacyModeForPolicy,type AlertPolicy,type Mode,type Urgency} from "./delivery.ts";
+import {rejectManagedDailyAlarm} from "./daily-ownership.ts";
 export {policyForLegacyMode,legacyModeForPolicy};
 export type {AlertPolicy,Mode};
 
@@ -33,6 +34,7 @@ export function validateAlarm(input: AlarmInput): string | null {
 }
 
 export async function mutateAlarm(env: Env, requestId: string, alarmId: string | null, input: AlarmInput | null, cancel = false) {
+  if(alarmId)await rejectManagedDailyAlarm(env,alarmId);
   const prior = await env.ALARM_DB.prepare("SELECT alarm_id, revision FROM alarm_commands WHERE request_id=?")
     .bind(requestId).first<{alarm_id:string;revision:number}>();
   if (prior) return { alarm_id: prior.alarm_id, revision: prior.revision, duplicate: true };

@@ -13,11 +13,13 @@ class ConditionalReconciler(
     private val coordinator: ConditionalCoordinator
 ) {
     fun reconcileOnce() {
-        val reports=store.pendingReports()
-        if(reports.isNotEmpty()) {
+        for (attempt in 0 until 4) {
+            val reports=ConditionalProtocol.boundedReportBatch(store.pendingReports())
+            if (reports.isEmpty()) break
             val reply=JSONObject(transport.uploadConditionalReports(ConditionalProtocol.reportBody(reports)))
             require(reply.getString("version")=="1")
             val cursors=reply.getJSONObject("cursors")
+            require(cursors.length() > 0)
             for(planId in cursors.keys())store.acknowledge(planId,cursors.getLong(planId))
         }
         var cursor=store.desiredCursor()
@@ -39,7 +41,15 @@ object ConditionalRuntime {
     fun store(context:Context):SqliteConditionalStore=storeInstance?:synchronized(this){storeInstance?:SqliteConditionalStore(context.applicationContext).also{storeInstance=it}}
     fun coordinator(context:Context)=ConditionalCoordinator(context.applicationContext,store(context),
         alarmSink=alarmSinkFactory?.invoke(context.applicationContext)?:com.openai.alarmcompanion.core.context.AndroidContextAlarmSink(context.applicationContext))
-    fun reconcile(context:Context){val transport=ServiceLocator.bridgeTransport(context)?:return;ConditionalReconciler(transport,store(context),coordinator(context)).reconcileOnce();com.openai.alarmcompanion.platform.context.ContextSensorRegistry.reconcile(context)}
+    fun reconcile(context:Context){
+        val transport=ServiceLocator.bridgeTransport(context)?:return
+        val store=store(context)
+        com.openai.alarmcompanion.platform.context.LocationTrace.flush(context,store)
+        ConditionalReconciler(transport,store,coordinator(context)).reconcileOnce()
+        com.openai.alarmcompanion.platform.context.ContextSensorRegistry.reconcile(context)
+        if (store.pendingReports(1).isNotEmpty())
+            com.openai.alarmcompanion.platform.context.ContextReceiptWake.enqueue(context)
+    }
     fun recover(context:Context){coordinator(context).recoverGeneration();com.openai.alarmcompanion.platform.context.ContextSensorRegistry.reconcile(context)}
     fun tick(context:Context){coordinator(context).tick();com.openai.alarmcompanion.platform.context.ContextSensorRegistry.reconcile(context)}
     fun evidence(context:Context,planId:String,evidence:com.openai.alarmcompanion.core.context.ContextEvidence){coordinator(context).accept(planId,evidence)}

@@ -1,7 +1,6 @@
 package com.openai.alarmcompanion.core.context
 
 import java.time.ZoneId
-import kotlin.math.abs
 
 /** Pure, replayable decision function. Its decision is committed only by the store CAS. */
 class ConditionalReducer {
@@ -16,15 +15,17 @@ class ConditionalReducer {
             val stage = plan.stages[ordinal]
             val through = if (stage.windows.isUnbounded) nowEpochMs else maxOf(nowEpochMs, cursor.activationEpochMs)
             val occurrences = stage.windows.occurrences(zone, through)
+            val newlyClosed = occurrences.filter { it.id !in cursor.closedOccurrenceIds && nowEpochMs >= it.endsAtMs }
+            if (newlyClosed.isNotEmpty()) cursor = cursor.copy(closedOccurrenceIds = cursor.closedOccurrenceIds + newlyClosed.map { it.id })
             val live = occurrences.firstOrNull { it.id !in cursor.closedOccurrenceIds && !it.skipped && nowEpochMs >= maxOf(it.startsAtMs, cursor.activationEpochMs) && nowEpochMs < it.endsAtMs }
             if (live != null) {
                 occurrence = live
                 nextWake = live.endsAtMs
-                cursor = cursor.copy(stageOrdinal = ordinal, state = ContextState.ELIGIBLE)
+                cursor = cursor.copy(stageOrdinal = ordinal, state = ContextState.ELIGIBLE, activeOccurrenceId = live.id,
+                    activeOccurrenceEndsAtMs = live.endsAtMs,
+                    placeOrigin = cursor.placeOrigin?.takeIf { it.occurrenceId == live.id && it.stageId == stage.id })
                 break
             }
-            val newlyClosed = occurrences.filter { it.id !in cursor.closedOccurrenceIds && (nowEpochMs >= it.endsAtMs) }
-            if (newlyClosed.isNotEmpty()) cursor = cursor.copy(closedOccurrenceIds = cursor.closedOccurrenceIds + newlyClosed.map { it.id })
             val remaining = occurrences.firstOrNull { it.id !in cursor.closedOccurrenceIds && it.startsAtMs > nowEpochMs }
             val exhausted = when (val windows = stage.windows) {
                 is ContextWindows.Once -> cursor.closedOccurrenceIds.contains(windows.date.toString())
@@ -45,11 +46,14 @@ class ConditionalReducer {
                     is ContextWindows.Recurring -> nowEpochMs + 86_400_000L
                     else -> null
                 }
-                cursor = cursor.copy(stageOrdinal = ordinal, state = ContextState.WAIT_WINDOW)
+                cursor = cursor.copy(stageOrdinal = ordinal, state = ContextState.WAIT_WINDOW,
+                    activeOccurrenceId = null, activeOccurrenceEndsAtMs = null, placeOrigin = null)
                 break
             }
             ordinal++
-            cursor = cursor.copy(stageOrdinal = ordinal, closedOccurrenceIds = emptySet(), activationEpochMs = nowEpochMs, activationElapsedMs = nowElapsedMs, state = ContextState.ARMING)
+            cursor = cursor.copy(stageOrdinal = ordinal, closedOccurrenceIds = emptySet(), activationEpochMs = nowEpochMs,
+                activationElapsedMs = nowElapsedMs, state = ContextState.ARMING, activeOccurrenceId = null,
+                activeOccurrenceEndsAtMs = null, placeOrigin = null)
         }
         if (ordinal >= plan.stages.size) return ContextReduction(cursor.copy(state = ContextState.EXHAUSTED), null, null, emptyList())
         val active = occurrence ?: return ContextReduction(cursor, null, nextWake, emptyList())
@@ -65,19 +69,22 @@ class ConditionalReducer {
         val latestGap = samples.lastOrNull { it.kind == EvidenceKind.GAP }?.elapsedMs ?: Long.MIN_VALUE
         val candidate = samples.filter { it.elapsedMs > latestGap }
         val walking = if(stage.condition.kind==ContextKind.WALKING_START)WalkingStart.assess(candidate,nowElapsedMs)else WalkingEpisode.assess(candidate, nowElapsedMs)
+        val crossing = stage.condition.kind.crossingDestination?.let { destination ->
+            crossing(plan, stage, active, cursor, candidate, latestGap, nowElapsedMs, destination)
+        }
+        if (crossing != null) cursor = cursor.copy(placeOrigin = crossing.first)
         val qualifies = when (stage.condition.kind) {
             ContextKind.WALKING_START -> walking.qualified
             ContextKind.SUSTAINED_ACTIVITY -> sustained(candidate, ContextActivity.WALKING, nowElapsedMs) != null
-            ContextKind.PLACE_ENTER -> enter(candidate, stage.condition, nowElapsedMs, cursor.activationElapsedMs)
-            ContextKind.PLACE_EXIT -> exit(candidate, stage.condition, nowElapsedMs, cursor.activationElapsedMs)
+            ContextKind.PLACE_ENTER, ContextKind.PLACE_EXIT -> crossing?.second?.reason == "qualified"
             ContextKind.PLACE_AND_WALKING -> {
                 val walk = sustained(candidate, ContextActivity.WALKING, nowElapsedMs)
                 walk != null && insideDuring(candidate, stage.condition, walk.second - 30_000L, walk.second, nowElapsedMs)
             }
             ContextKind.PROPERTY_DEPARTURE_VEHICLE -> departure(candidate, stage.condition, nowElapsedMs, cursor.activationElapsedMs)
         }
-        val result = if (qualifies && nowEpochMs < active.endsAtMs) ContextQualification(plan.id, stage.id, active.id, nowEpochMs, stage.condition.kind.name.lowercase()) else null
-        return ContextReduction(cursor.copy(gapReason = null), result, nextWake, samples, walking)
+        val result = if (qualifies && nowEpochMs < active.endsAtMs - 5_000L) ContextQualification(plan.id, stage.id, active.id, nowEpochMs, stage.condition.kind.name.lowercase()) else null
+        return ContextReduction(cursor.copy(gapReason = null), result, nextWake, samples, walking, crossing?.second)
     }
 
     private fun sustained(samples: List<ContextEvidence>, target: ContextActivity, now: Long, after: Long = Long.MIN_VALUE): Pair<Long, Long>? {
@@ -115,20 +122,71 @@ class ConditionalReducer {
         return null
     }
 
-    private fun enter(samples: List<ContextEvidence>, condition: ContextCondition, now: Long, activation: Long): Boolean {
-        val places = placeSamples(samples, condition).filter { it.elapsedMs >= activation }
-        val inside = stable(places, PlaceSide.INSIDE, now) ?: return false
-        if (condition.allowAlreadyInside) return true
-        val prior = places.filter { it.elapsedMs < inside.first }
-        return originBaseline(prior, PlaceSide.OUTSIDE)
+    private data class PlaceRun(val first: Long, val last: Long, val count: Int)
+
+    /** A new side or a long break interrupts a dwell. Earlier confirmed dwells
+     * remain available when the phone reports uncertainty at the boundary. */
+    private fun placeRuns(samples: List<ContextEvidence>, side: PlaceSide): List<PlaceRun> {
+        val runs = mutableListOf<PlaceRun>()
+        var start = 0L
+        var last = 0L
+        var lastCounted = 0L
+        var count = 0
+        for (sample in samples) {
+            val time = sample.elapsedMs
+            if (count > 0 && (sample.placeSide != side || time - last !in 1..30_000L)) {
+                runs += PlaceRun(start, last, count)
+                count = 0
+            }
+            if (sample.placeSide != side) continue
+            if (count == 0) {
+                start = time
+                lastCounted = time
+                count = 1
+            } else if (time - lastCounted >= 2_000L) {
+                lastCounted = time
+                count++
+            }
+            last = time
+        }
+        if (count > 0) runs += PlaceRun(start, last, count)
+        return runs
     }
 
-    /** The uncertainty band between two stable sides is expected, not a new
-     * origin. UNKNOWN still interrupts either dwell, but does not erase a
-     * completed origin dwell while the user traverses the boundary. */
-    private fun originBaseline(samples:List<ContextEvidence>, side:PlaceSide):Boolean {
-        val end=samples.indexOfLast { it.placeSide==side }
-        return end>=0 && stable(samples.take(end+1),side,samples[end].elapsedMs)!=null
+    private fun crossing(
+        plan: ContextPlan, stage: ContextStage, occurrence: ContextOccurrence, cursor: ContextCursor,
+        samples: List<ContextEvidence>, latestGap: Long, now: Long, destination: PlaceSide
+    ): Pair<ContextPlaceOrigin?, ContextPlaceProgress> {
+        val places = placeSamples(samples, stage.condition)
+        val originSide = if (destination == PlaceSide.INSIDE) PlaceSide.OUTSIDE else PlaceSide.INSIDE
+        val remembered = cursor.placeOrigin?.takeIf { origin ->
+            origin.definitionHash == plan.definitionHash && origin.desiredRevision == plan.desiredRevision &&
+                origin.stageId == stage.id && origin.occurrenceId == occurrence.id &&
+                origin.generation == cursor.generation && origin.bootId == cursor.bootId &&
+                origin.firstElapsedMs >= cursor.activationElapsedMs && origin.firstElapsedMs > latestGap &&
+                now - origin.lastElapsedMs in 0..PLACE_ORIGIN_MAX_AGE_MS &&
+                places.none { it.elapsedMs in origin.firstElapsedMs..origin.lastElapsedMs && it.placeSide != originSide }
+        }
+        val observed = placeRuns(places, originSide).lastOrNull { run ->
+            run.last - run.first >= 30_000L && now - run.last <= PLACE_ORIGIN_MAX_AGE_MS
+        }
+        val origin = if (observed != null && (remembered == null || observed.last > remembered.lastElapsedMs)) {
+            ContextPlaceOrigin(plan.definitionHash, plan.desiredRevision, stage.id, occurrence.id,
+                cursor.generation, cursor.bootId, observed.first, observed.last)
+        } else remembered
+        if (origin == null && !stage.condition.allowAlreadyInside) {
+            return null to ContextPlaceProgress("waiting_for_origin")
+        }
+        val latest = places.lastOrNull()
+        val destinationRun = placeRuns(places, destination).lastOrNull {
+            it.last == latest?.elapsedMs && now - it.last <= 20_000L && it.first > (origin?.lastElapsedMs ?: Long.MIN_VALUE)
+        } ?: return origin to ContextPlaceProgress("waiting_for_destination")
+        val duration = destinationRun.last - destinationRun.first
+        val requiredSamples = if (destination == PlaceSide.INSIDE && !stage.condition.allowAlreadyInside) 3 else 2
+        val dwell = if (stage.condition.allowAlreadyInside) 30_000L else 15_000L
+        val qualified = duration >= dwell && destinationRun.count >= requiredSamples
+        return origin to ContextPlaceProgress(if (qualified) "qualified" else "confirming_destination",
+            (minOf(dwell, duration) / 1000L).toInt(), destinationRun.count, destinationRun.last)
     }
 
     private fun insideDuring(samples: List<ContextEvidence>, condition: ContextCondition, from: Long, to: Long, now: Long): Boolean {
@@ -140,17 +198,6 @@ class ConditionalReducer {
         if (run.last().elapsedMs - run.first().elapsedMs < 30_000L) return false
         if (run.none { it.elapsedMs - run.first().elapsedMs >= 20_000L }) return false
         return run.zipWithNext().none { (a,b) -> b.elapsedMs - a.elapsedMs > 30_000L || b.elapsedMs == a.elapsedMs }
-    }
-
-    /** Departure is a confirmed boundary crossing, regardless of transport mode.
-     * Starting outside, noisy/unknown fixes and geofence callbacks alone cannot qualify. */
-    private fun exit(samples: List<ContextEvidence>, condition: ContextCondition, now: Long, activation: Long): Boolean {
-        val places = placeSamples(samples, condition).filter { it.elapsedMs >= activation }
-        // Shorter departure confirmation; origin baseline, arrival and vehicle
-        // rules retain their existing dwell, accuracy and freshness safeguards.
-        val outside = stable(places, PlaceSide.OUTSIDE, now, dwellMs = 15_000L) ?: return false
-        val prior = places.filter { it.elapsedMs < outside.first }
-        return originBaseline(prior, PlaceSide.INSIDE)
     }
 
     private fun departure(samples: List<ContextEvidence>, condition: ContextCondition, now: Long, activation: Long): Boolean {

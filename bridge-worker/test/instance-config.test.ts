@@ -152,3 +152,23 @@ test("the Sheet mirror verifies the friend account even after cached credentials
   assert.match(String("error" in rejected && rejected.error), /unauthorized_google_identity/);
   assert.deepEqual(calls, ["https://oauth2.googleapis.com/token", "https://oauth2.googleapis.com/tokeninfo"]);
 });
+
+test("five-minute cleanup expires only old nonce records and tolerates delayed or repeated cron",async t=>{
+  const env=Object.assign(sqliteEnv(),pins);
+  t.after(()=>env.sqlite.close());
+  const worker=createStagingWorker();
+  const insert=env.sqlite.prepare("INSERT INTO device_nonces VALUES ('fixture',?,?)");
+  insert.run("past",299);insert.run("boundary",300);insert.run("live",900);
+  async function tick(seconds:number) {
+    const pending:Promise<unknown>[]=[];
+    await worker.scheduled({scheduledTime:seconds*1000} as ScheduledController,env,{
+      ...context,waitUntil(p:Promise<unknown>){pending.push(p);}
+    } as ExecutionContext);
+    await Promise.all(pending);
+    return env.sqlite.prepare("SELECT nonce FROM device_nonces ORDER BY nonce").all().map(row=>row.nonce);
+  }
+  assert.deepEqual(await tick(240),["boundary","live","past"]);
+  assert.deepEqual(await tick(300),["boundary","live"]);
+  assert.deepEqual(await tick(300),["boundary","live"]);
+  assert.deepEqual(await tick(1200),[]);
+});

@@ -70,7 +70,7 @@ object ServiceLocator {
 
     fun reconciler(context: Context): AlarmReconciler? {
         val config = DeviceProtectedBridgeConfigProvider(context).load() ?: return null
-        val transport = try { HttpUrlConnectionBridgeTransport(config) } catch (_: IllegalArgumentException) { return null }
+        val transport = try { HttpUrlConnectionBridgeTransport(config,capacityObservation={ com.openai.alarmcompanion.platform.CapacityGuard.observe(context.applicationContext,it) }) } catch (_: IllegalArgumentException) { return null }
         val appContext = context.applicationContext
         val outbox = reportOutbox(appContext)
         val healthProvider = BasicDeviceHealthProvider(
@@ -91,6 +91,8 @@ object ServiceLocator {
             contextOutputFlags = { BuildConfig.CONTEXT_OUTPUT_ENABLED to BuildConfig.CONTEXT_WALKING_OUTPUT_ENABLED },
             contextFirstWalkingSupported = { true },
             contextPlaceCrossingSupported = { true },
+            contextPlaceWindowsSupported = { true },
+            contextDailyArrivalFallbackSupported = { true },
             contextPlaceOutputEnabled = { com.openai.alarmcompanion.core.context.ContextOutputRelease.gate().placeEnabled },
             contextStepSensing = { com.openai.alarmcompanion.platform.context.ContextStepSensor.snapshot(appContext) },
             diagnosticSamples = {
@@ -111,7 +113,7 @@ object ServiceLocator {
 
     fun bridgeTransport(context: Context): BridgeTransport? {
         val config = DeviceProtectedBridgeConfigProvider(context.applicationContext).load() ?: return null
-        return try { HttpUrlConnectionBridgeTransport(config) } catch (_: IllegalArgumentException) { null }
+        return try { HttpUrlConnectionBridgeTransport(config,capacityObservation={ com.openai.alarmcompanion.platform.CapacityGuard.observe(context.applicationContext,it) }) } catch (_: IllegalArgumentException) { null }
     }
 
     fun scheduledActionStore(context: Context): ScheduledActionStore = scheduledActionStoreInstance ?: synchronized(this) {
@@ -146,7 +148,7 @@ object ServiceLocator {
         val config = DeviceProtectedBridgeConfigProvider(context).load() ?: return
         val stored = DeviceProtectedPushTokenStore(context).load() ?: return
         if (stored.isRegisteredFor(config.keyId)) return
-        val transport = HttpUrlConnectionBridgeTransport(config)
+        val transport = HttpUrlConnectionBridgeTransport(config,capacityObservation={ com.openai.alarmcompanion.platform.CapacityGuard.observe(context.applicationContext,it) })
         transport.uploadPushToken(stored.token)
         DeviceProtectedPushTokenStore(context).markRegistered(stored.token, config.keyId)
     }

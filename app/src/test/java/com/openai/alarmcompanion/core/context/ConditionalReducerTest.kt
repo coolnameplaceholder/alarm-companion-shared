@@ -35,9 +35,10 @@ class ConditionalReducerTest {
     @Test fun enterRequiresOutsideAfterActivationAndUnknownBreaksInside(){
         val p=plan(ContextKind.PLACE_ENTER,place="house")
         assertNull(reduce(p,listOf(place(0,PlaceSide.INSIDE),place(30_000,PlaceSide.INSIDE)),30_000).qualification)
-        val crossing=listOf(place(0,PlaceSide.OUTSIDE),place(30_000,PlaceSide.OUTSIDE),place(60_000,PlaceSide.INSIDE),place(90_000,PlaceSide.INSIDE))
+        val crossing=listOf(place(0,PlaceSide.OUTSIDE),place(30_000,PlaceSide.OUTSIDE),place(60_000,PlaceSide.INSIDE),place(70_000,PlaceSide.INSIDE),place(90_000,PlaceSide.INSIDE))
         assertNotNull(reduce(p,crossing,90_000).qualification)
         assertNotNull(reduce(p,crossing+place(45_000,PlaceSide.UNKNOWN),90_000).qualification)
+        assertNotNull(reduce(p,crossing+listOf(place(45_000,PlaceSide.UNKNOWN),place(50_000,PlaceSide.OUTSIDE)),90_000).qualification)
         assertNull(reduce(p,crossing+place(75_000,PlaceSide.UNKNOWN),90_000).qualification)
         val already=plan(ContextKind.PLACE_ENTER,place="house",allow=true)
         assertNotNull(reduce(already,listOf(place(0,PlaceSide.INSIDE),place(30_000,PlaceSide.INSIDE)),30_000).qualification)
@@ -100,7 +101,7 @@ class ConditionalReducerTest {
     }
     @Test fun gapBreaksEntryBaselineAndDepartureEpisode(){
         val gap=ContextEvidence(EvidenceKind.GAP,"provider",1,"boot",45_000,45_000,45_000,hash,"s1")
-        val entering=listOf(place(0,PlaceSide.OUTSIDE),place(30_000,PlaceSide.OUTSIDE),place(60_000,PlaceSide.INSIDE),place(90_000,PlaceSide.INSIDE))
+        val entering=listOf(place(0,PlaceSide.OUTSIDE),place(30_000,PlaceSide.OUTSIDE),place(60_000,PlaceSide.INSIDE),place(75_000,PlaceSide.INSIDE),place(90_000,PlaceSide.INSIDE))
         assertNull(reduce(plan(ContextKind.PLACE_ENTER,place="house"),entering+gap,90_000).qualification)
         val vehicle=listOf(activity(60_000,ContextActivity.IN_VEHICLE),activity(90_000,ContextActivity.IN_VEHICLE),activity(120_000,ContextActivity.IN_VEHICLE))
         val path=listOf(place(0,PlaceSide.INSIDE),place(30_000,PlaceSide.INSIDE),place(60_000,PlaceSide.OUTSIDE),place(90_000,PlaceSide.OUTSIDE).copy(distanceBeyondOuterMeters=550f,displacementFromInsideMeters=550f),place(120_000,PlaceSide.OUTSIDE).copy(distanceBeyondOuterMeters=560f,displacementFromInsideMeters=560f))
@@ -151,12 +152,61 @@ class ConditionalReducerTest {
         assertNull(reduce(p,path+ContextEvidence(EvidenceKind.GAP,"provider",1,"boot",67_500,67_500,67_500,hash,"s1"),75_000).qualification)
     }
 
-    @Test fun arrivalStillRequiresThirtySecondsOnTheNewSide() {
+    @Test fun arrivalRequiresThreeSeparatedFixesAndFifteenSecondsOnTheNewSide() {
         val p=plan(ContextKind.PLACE_ENTER,place="house")
         val baseline=listOf(place(0,PlaceSide.OUTSIDE),place(30_000,PlaceSide.OUTSIDE),place(60_000,PlaceSide.INSIDE))
         assertNull(reduce(p,baseline+place(75_000,PlaceSide.INSIDE),75_000).qualification)
-        assertNull(reduce(p,baseline+place(89_999,PlaceSide.INSIDE),89_999).qualification)
-        assertNotNull(reduce(p,baseline+place(90_000,PlaceSide.INSIDE),90_000).qualification)
+        assertNull(reduce(p,baseline+listOf(place(61_000,PlaceSide.INSIDE),place(75_000,PlaceSide.INSIDE)),75_000).qualification)
+        val middle = place(65_000,PlaceSide.INSIDE)
+        assertNull(reduce(p,baseline+listOf(middle,middle,place(74_999,PlaceSide.INSIDE)),74_999).qualification)
+        assertNotNull(reduce(p,baseline+listOf(middle,place(75_000,PlaceSide.INSIDE)),75_000).qualification)
+        assertNull(reduce(p,baseline+listOf(middle,middle.copy(placeSide=PlaceSide.UNKNOWN),place(75_000,PlaceSide.INSIDE)),75_000).qualification)
+    }
+
+    @Test fun confirmedOriginSurvivesEvictionButExpiresAndRejectsGapsOrContradictions() {
+        val p = plan(ContextKind.PLACE_ENTER, place = "house")
+        val outside = listOf(place(0, PlaceSide.OUTSIDE), place(30_000, PlaceSide.OUTSIDE))
+        val before = reduce(p, outside, 30_000).cursor
+        assertTrue(before.hasFreshPlaceOrigin(30_000))
+        val inside = listOf(place(60_000,PlaceSide.INSIDE),place(65_000,PlaceSide.INSIDE),place(75_000,PlaceSide.INSIDE))
+        assertNotNull(reducer.reduce(p,before,inside,75_000,75_000).qualification)
+        val gap = activity(55_000).copy(kind=EvidenceKind.GAP)
+        val afterGap = reducer.reduce(p,before,inside+gap,75_000,75_000)
+        assertNull(afterGap.qualification)
+        assertNull(afterGap.cursor.placeOrigin)
+        val contradiction = place(20_000,PlaceSide.UNKNOWN)
+        assertNull(reducer.reduce(p,before,inside+contradiction,75_000,75_000).qualification)
+        assertNull(reducer.reduce(p.copy(desiredRevision=2),before,inside,75_000,75_000).qualification)
+        val late = inside.map { it.copy(atEpochMs=it.atEpochMs+PLACE_ORIGIN_MAX_AGE_MS,
+            elapsedMs=it.elapsedMs+PLACE_ORIGIN_MAX_AGE_MS, receivedElapsedMs=it.receivedElapsedMs+PLACE_ORIGIN_MAX_AGE_MS) }
+        val at = late.last().elapsedMs
+        assertFalse(before.hasFreshPlaceOrigin(at))
+        assertNull(reducer.reduce(p,before,late,at,at).qualification)
+    }
+
+    @Test fun overlappingEligibilityStatusDoesNotReusePriorDailyOccurrence() {
+        val windows = ContextWindows.Recurring(LocalDate.parse("1970-01-01"), LocalTime.of(0,0), LocalTime.of(0,5),ContextRecurrence("daily"))
+        val p = plan(ContextKind.PLACE_ENTER, windows, place = "house")
+        val previous = reduce(p,listOf(place(0,PlaceSide.OUTSIDE),place(30_000,PlaceSide.OUTSIDE)),30_000).cursor
+        val inside = listOf(60_000L,65_000L,75_000L).map { place(86_400_000L+it,PlaceSide.INSIDE) }
+        val next = reducer.reduce(p,previous,inside,inside.last().elapsedMs,inside.last().elapsedMs)
+        assertEquals("1970-01-01", previous.activeOccurrenceId)
+        assertEquals("1970-01-02", next.cursor.activeOccurrenceId)
+        assertEquals(86_700_000L,next.cursor.activeOccurrenceEndsAtMs)
+        assertEquals(ContextState.ELIGIBLE, next.cursor.state)
+        assertNull(next.qualification)
+        assertNull(next.cursor.placeOrigin)
+    }
+
+    @Test fun backlogDeliveryKeepsLocationEventTimeAndRejectsStaleDestination() {
+        val p = plan(ContextKind.PLACE_ENTER, place = "house")
+        val input = listOf(place(0,PlaceSide.OUTSIDE),place(30_000,PlaceSide.OUTSIDE),
+            place(60_000,PlaceSide.INSIDE),place(65_000,PlaceSide.INSIDE),place(75_000,PlaceSide.INSIDE))
+        assertNotNull(reduce(p,input.map { it.copy(receivedElapsedMs=90_000L) },90_000L).qualification)
+        val stale = input.map { it.copy(receivedElapsedMs=96_000L) }
+        assertNull(reduce(p,stale,96_000L).qualification)
+        val newFix = place(114_000,PlaceSide.INSIDE)
+        assertNull(reduce(p,stale+newFix,114_000L).qualification)
     }
 
     @Test fun nearbyBuildingConfirmationDiscsRemainDistinctDespiteCoarseFenceOverlap() {
@@ -166,6 +216,14 @@ class ConditionalReducerTest {
         assertEquals(PlaceSide.OUTSIDE,PlaceGeometry.assess(cabin,house.center,8.0).side)
         assertEquals(PlaceSide.UNKNOWN,PlaceGeometry.assess(house,house.center,30.0).side)
         assertEquals(PlaceSide.UNKNOWN,PlaceGeometry.assess(house,house.center,150.0).side)
+    }
+
+    @Test fun crossingCannotCommitWithoutTimeForNormalAlarmHandoff(){
+        val p=plan(ContextKind.PLACE_EXIT,ContextWindows.Once(LocalDate.parse("1970-01-01"),LocalTime.of(0,0),LocalTime.of(0,2)),"house")
+        val evidence=listOf(place(0,PlaceSide.INSIDE),place(30_000,PlaceSide.INSIDE),place(99_000,PlaceSide.OUTSIDE),place(114_000,PlaceSide.OUTSIDE))
+        assertNotNull(reduce(p,evidence,114_000).qualification)
+        assertNull(reduce(p,evidence,115_000).qualification)
+        assertNull(reduce(p,evidence,120_000).qualification)
     }
 
 }

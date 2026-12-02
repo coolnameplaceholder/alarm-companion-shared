@@ -7,8 +7,10 @@ import com.openai.alarmcompanion.core.AlarmRecord
 import com.openai.alarmcompanion.core.AlarmStore
 import com.openai.alarmcompanion.core.CancelAlarmCommand
 import com.openai.alarmcompanion.core.DeviceMutationResult
+import com.openai.alarmcompanion.core.DeviceMutationStatus
 import com.openai.alarmcompanion.core.ScheduleAlarmCommand
 import com.openai.alarmcompanion.core.ScheduleEntityKind
+import org.json.JSONObject
 
 interface LocalAlarmGateway {
     fun highestRevision(alarmId: String): Long?
@@ -37,7 +39,17 @@ class CoordinatorLocalAlarmGateway(
             .sortedBy { it.sequence }
             .toList()
 
-    override fun schedule(desired: DesiredAlarmSnapshot): DeviceMutationResult = coordinator.schedule(
+    override fun schedule(desired: DesiredAlarmSnapshot): DeviceMutationResult {
+        val marker = desired.metadata["daily_cycle"]?.let { encoded ->
+            runCatching {
+                val data = JSONObject(encoded)
+                require(data.keys().asSequence().toSet() == setOf("routine_id","cycle_date","cutoff_epoch_ms"))
+                ConditionalProtocol.dailyAlarmMarker(data)
+            }.getOrElse {
+                return DeviceMutationResult(DeviceMutationStatus.FAILED,desired.alarmId,desired.revision,"invalid_daily_cycle_alarm")
+            }
+        }
+        return coordinator.schedule(
         ScheduleAlarmCommand(
             alarmId = desired.alarmId,
             revision = desired.revision,
@@ -55,9 +67,11 @@ class CoordinatorLocalAlarmGateway(
             location = desired.metadata["location"]?.takeIf{it.isNotBlank()},
             priorityLevel = com.openai.alarmcompanion.core.PriorityCompatibility.fromRemote(
                 desired.metadata["priority_level"]?.toIntOrNull(), desired.metadata["priority_model"]
-            )
+            ),
+            dailyCycle = marker
         )
-    )
+        )
+    }
 
     override fun cancel(desired: DesiredAlarmSnapshot): DeviceMutationResult = coordinator.cancel(
         CancelAlarmCommand(

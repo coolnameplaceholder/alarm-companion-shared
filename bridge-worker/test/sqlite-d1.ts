@@ -18,6 +18,7 @@ export function sqliteEnv(): Env & { sqlite: DatabaseSync } {
   sqlite.exec(readFileSync(new URL("../migrations/0012_notes.sql", import.meta.url), "utf8"));
   sqlite.exec(readFileSync(new URL("../migrations/0013_conditional.sql", import.meta.url), "utf8"));
   sqlite.exec(readFileSync(new URL("../migrations/0014_notes_activity_audit.sql", import.meta.url), "utf8"));
+  sqlite.exec(readFileSync(new URL("../migrations/0015_conditional_daily.sql", import.meta.url), "utf8"));
   const database = {
     prepare(sql: string) {
       let values: unknown[] = [];

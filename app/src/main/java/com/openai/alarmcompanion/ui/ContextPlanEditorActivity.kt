@@ -121,7 +121,7 @@ class ContextPlanEditorActivity : Activity() {
             com.openai.alarmcompanion.core.context.ContextOutputRelease.gate().allowsDefinition(definition.toString())
         }.getOrDefault(false)
         hint.text = if (supported) "Alarm me is available for this selection. New place reminders start as Record only; choose Alarm me to enable vibration or your selected delivery."
-            else "Alarm me is not available for this selection. Choose Record only, or select an approved place and Any time. First or steady walking also supports Any time."
+            else "Alarm me is not available for this selection. Choose Record only, or select an approved place. First or steady walking also supports Any time."
     }
     private fun addStage(old: JSONObject?, fallback: Boolean = false) { val form = StageForm(old, fallback); forms += form; stages.addView(form.box); refreshOutputHint() }
     private inner class StageForm(val old: JSONObject?, fallback: Boolean) {
@@ -271,7 +271,7 @@ class ContextPlanEditorActivity : Activity() {
             ?: previous?.optString("mode", "dry_run") ?: "dry_run"
         return ContextConsumerModels.definition(titleField.text.toString(), notesField.text.toString(), stages, previous, timezoneField.text.toString().trim(), chosenDelivery, mode).also {
             if (mode == "live" && executionChoice != null) require(com.openai.alarmcompanion.core.context.ContextOutputRelease.gate().allowsDefinition(it.toString())) {
-                "Alarm me is not available for this condition and place. Choose Record only, or an approved place with Any time. First or steady walking also supports Any time."
+                "Alarm me is not available for this condition and place. Choose Record only, or an approved place. First or steady walking also supports Any time."
             }
         }
     }

@@ -222,8 +222,10 @@ data class DeviceHealthEnvelope(
     val contextWalkingOutputEnabled:Boolean? = null,
     val contextFirstWalkingSupported:Boolean? = null,
     val contextPlaceCrossingSupported:Boolean? = null,
+    val contextPlaceWindowsSupported:Boolean? = null,
     val contextPlaceOutputEnabled:Boolean? = null,
-    val contextStepSensing:String? = null
+    val contextStepSensing:String? = null,
+    val contextDailyArrivalFallbackSupported:Boolean? = null
 )
 
 interface DeviceHealthProvider {
@@ -244,8 +246,10 @@ class BasicDeviceHealthProvider(
     private val contextOutputFlags: () -> Pair<Boolean,Boolean>? = { null },
     private val contextFirstWalkingSupported: () -> Boolean? = { null },
     private val contextPlaceCrossingSupported: () -> Boolean? = { null },
+    private val contextPlaceWindowsSupported: () -> Boolean? = { null },
     private val contextPlaceOutputEnabled: () -> Boolean? = { null },
-    private val contextStepSensing: () -> String? = { null }
+    private val contextStepSensing: () -> String? = { null },
+    private val contextDailyArrivalFallbackSupported: () -> Boolean? = { null }
 ) : DeviceHealthProvider {
     override fun snapshot(): DeviceHealthEnvelope {
         val r = readiness()
@@ -286,8 +290,10 @@ class BasicDeviceHealthProvider(
             contextWalkingOutputEnabled=output?.second,
             contextFirstWalkingSupported=contextFirstWalkingSupported(),
             contextPlaceCrossingSupported=contextPlaceCrossingSupported(),
+            contextPlaceWindowsSupported=contextPlaceWindowsSupported(),
             contextPlaceOutputEnabled=contextPlaceOutputEnabled(),
-            contextStepSensing=contextStepSensing()
+            contextStepSensing=contextStepSensing(),
+            contextDailyArrivalFallbackSupported=contextDailyArrivalFallbackSupported()
         )
     }
 }

@@ -1,6 +1,8 @@
 import {getActivity,getStats,type ActivityQuery} from "./activity.ts";
 import {patchItemDetails,type DetailsPatch} from "./details.ts";
-import {createConditional,updateConditional,conditionalDesired,ingestConditionalReports,listPlaces,configurePlace} from "./conditional.ts";
+import {createConditional,updateConditional,conditionalOwner,conditionalDesired,getConditional,ingestConditionalReports,listPlaces,configurePlace} from "./conditional.ts";
+import {DAILY_QUERY} from "./daily-ownership.ts";
+import {recordDailyAlarmFire} from "./daily-routines.ts";
 import { MAX_DEVICE_BODY_BYTES } from "./constants.ts";
 import { validContextDiagnostics } from "./context-diagnostics.ts";
 import type { Env } from "./types.ts";
@@ -13,9 +15,15 @@ import {createSeries,ensureSeriesOccurrence,expandSeriesWindow} from "./series.t
 import type {SeriesSpec} from "./recurrence.ts";
 import {cancelScheduledAction,desiredScheduledAction,scheduleMediaPause,scheduledActionJson} from "./scheduled-actions.ts";
 
+import { capacityForPhone, isCapacityLimit } from "./capacity.ts";
+
 const encoder = new TextEncoder();
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const STATES = new Set(["received_by_device","armed","failed","fired","output_started","sound_started","vibration_started","snoozed","dismissed","cancelled"]);
+const dailyAlarmMetadata=`(SELECT json_object('routine_id',o.routine_id,'cycle_date',o.cycle_date,'cutoff_epoch_ms',o.cutoff_epoch_ms)
+  FROM conditional_daily_occurrences o WHERE o.alarm_id=alarms.alarm_id) AS daily_cycle`;
+const ownsAlarm=`NOT EXISTS(SELECT 1 FROM conditional_alarm_owners owner WHERE owner.alarm_id=alarms.alarm_id AND owner.device_id<>?)`;
+const dailyAlarmNegotiated=`(?=1 OR NOT EXISTS(SELECT 1 FROM conditional_daily_occurrences o WHERE o.alarm_id=alarms.alarm_id))`;
 const DIAGNOSTIC_EVENTS = new Set(["CACHE_HIT","CACHE_MISS","CACHE_INVALIDATED","LOCAL_SNAPSHOT","SCHEDULE_FETCH","SCHEDULE_SEARCH","LINKED_CALENDAR_QUERY","RANGE_REFRESH","RECONCILIATION","UI_MUTATION","UI_STATE","DAILY_CONTROL","WEEK_CONTROL","WINDOW_RESIZED","REFRESH_SUPERSEDED","REFRESH_DEFERRED"]);
 const DIAGNOSTIC_RESULTS = new Set(["OK","EMPTY","UNAVAILABLE","PERMISSION_DENIED","FAILED","SERVER_COMMITTED_LOCAL_PENDING"]);
 function validCalendarDiagnostics(value:unknown){
@@ -55,12 +63,18 @@ async function authenticate(request:Request,env:Env,body:string){
   const device=await env.ALARM_DB.prepare("SELECT secret_b64 FROM devices WHERE key_id=? AND revoked_at IS NULL").bind(keyId).first<{secret_b64:string}>();if(!device)return null;
   const url=new URL(request.url);const path=url.pathname+url.search;const canonical=["alarm-auth-v1",request.method.toUpperCase(),path,keyId,ts,nonce,await hexSha256(body)].join("\n");
   if(!constantTime(await hmacHex(device.secret_b64,canonical),signature))return null;
-  await env.ALARM_DB.prepare("DELETE FROM device_nonces WHERE expires_at<?").bind(now).run();
-  try{await env.ALARM_DB.prepare("INSERT INTO device_nonces(key_id,nonce,expires_at) VALUES(?,?,?)").bind(keyId,nonce,now+600).run();}catch{return null;}
+  try{await env.ALARM_DB.prepare("INSERT INTO device_nonces(key_id,nonce,expires_at) VALUES(?,?,?)").bind(keyId,nonce,now+600).run();}catch(error){if(isCapacityLimit(error))throw error;return null;}
   return keyId;
 }
 
 export async function deviceRoute(request:Request,env:Env,ctx?:ExecutionContext):Promise<Response|null>{
+  try { return await handleDeviceRoute(request,env,ctx); }
+  catch(error) {
+    if (!isCapacityLimit(error) || env.CAPACITY_MONITOR_ENABLED !== "true" || !new URL(request.url).pathname.startsWith("/v1/device/")) throw error;
+    return Response.json({error:"capacity_exhausted"},{status:503,headers:{"Cache-Control":"no-store","X-Alarm-Capacity":env.CAPACITY_ACKNOWLEDGED_DAY===new Date().toISOString().slice(0,10)?"blocked-known":"blocked"}});
+  }
+}
+async function handleDeviceRoute(request:Request,env:Env,ctx?:ExecutionContext):Promise<Response|null>{
   const url=new URL(request.url);
   if(url.pathname==="/v1/device/pair"&&request.method==="POST"){
     if(!await allowPairAttempt(request,env))return json({error:"rate_limited"},429);
@@ -82,6 +96,7 @@ export async function deviceRoute(request:Request,env:Env,ctx?:ExecutionContext)
   if(!["GET","POST"].includes(request.method))return json({error:"method_not_allowed"},405);
   let body="";try{body=await boundedBody(request);}catch{return json({error:"request_too_large"},413);}
   const keyId=await authenticate(request,env,body);if(!keyId)return json({error:"unauthorized"},401);
+  const daily=url.searchParams.get(DAILY_QUERY)==='1';
 
   if ((url.pathname === "/v1/device/activity" || url.pathname === "/v1/device/stats") && request.method === "GET") {
     try {
@@ -116,13 +131,21 @@ export async function deviceRoute(request:Request,env:Env,ctx?:ExecutionContext)
     } catch(error) { return controlError(error); }
   }
   if(url.pathname==='/v1/device/conditional-desired'&&request.method==='GET') {
-    if([...url.searchParams.keys()].some(key=>key!=='cursor')||url.searchParams.getAll('cursor').length>1)return json({error:'invalid_conditional_cursor'},400);
+    if([...url.searchParams.keys()].some(key=>key!=='cursor'&&key!==DAILY_QUERY)||url.searchParams.getAll('cursor').length>1||
+      url.searchParams.getAll(DAILY_QUERY).length>1||(url.searchParams.has(DAILY_QUERY)&&!daily))return json({error:'invalid_conditional_cursor'},400);
     const cursor=url.searchParams.get('cursor')??undefined;
     if(cursor!==undefined&&(!cursor||cursor.length>4096))return json({error:'invalid_conditional_cursor'},400);
-    try{return json(await conditionalDesired(env,keyId,cursor));}catch(error){return controlError(error);}
+    try{return json(await conditionalDesired(env,keyId,cursor,daily));}catch(error){return controlError(error);}
+  }
+  if(url.pathname==='/v1/device/conditional'&&request.method==='GET') {
+    const planId=url.searchParams.get('plan_id');
+    if(!planId||!UUID.test(planId)||[...url.searchParams.keys()].length!==1)return json({error:'invalid_conditional_query'},400);
+    if((await conditionalOwner(env,planId))?.device_id!==keyId)return json({error:'conditional_not_found'},404);
+    try{return json({version:'1',...await getConditional(env,planId)});}catch(error){return controlError(error);}
   }
   if(url.pathname==='/v1/device/conditional-reports'&&request.method==='POST') {
-    try{return json(await ingestConditionalReports(env,keyId,JSON.parse(body)));}catch(error){return controlError(error);}
+    let input:unknown;try{input=JSON.parse(body);}catch{return json({error:"invalid_json"},400);}
+    try{return json(await ingestConditionalReports(env,keyId,input));}catch(error){return controlError(error);}
   }
   if(url.pathname==='/v1/device/places'&&request.method==='GET') {
     if(url.search)return json({error:'invalid_places_query'},400);
@@ -142,7 +165,10 @@ export async function deviceRoute(request:Request,env:Env,ctx?:ExecutionContext)
       let result:unknown;
       if(url.pathname.endsWith('conditional-create'))result=await createConditional(env,p.request_id,p.definition,keyId);
       else if(url.pathname.endsWith('place-configure'))result=await configurePlace(env,p.request_id,p.place,Number(p.expected_revision??0));
-      else result=await updateConditional(env,p.request_id,String(p.plan_id),Number(p.expected_revision),p.patch??{},url.pathname.endsWith('conditional-cancel'));
+      else {
+        if((await conditionalOwner(env,String(p.plan_id)))?.device_id!==keyId)return json({error:'conditional_not_found'},404);
+        result=await updateConditional(env,p.request_id,String(p.plan_id),Number(p.expected_revision),p.patch??{},cancel);
+      }
       ctx?.waitUntil(sendWakeHints(env).catch(()=>undefined));return json({version:'1',...result as Record<string,unknown>});
     } catch(error){return controlError(error);}
   }
@@ -150,12 +176,16 @@ export async function deviceRoute(request:Request,env:Env,ctx?:ExecutionContext)
     const now=Date.now();const earliest=now-7*86_400_000;const latest=now+30*86_400_000;
     // This is the execution feed, not the calendar browser. Canonical reminders
     // outside the rolling horizon stay in D1 and are exposed by /schedule only.
-    const rows=await env.ALARM_DB.prepare(`SELECT * FROM alarms WHERE ((fire_at_epoch_ms BETWEEN ? AND ?) OR (canceled=1 AND updated_at>=?))
-        AND NOT EXISTS(SELECT 1 FROM conditional_activations ca JOIN conditional_plans cp ON cp.plan_id=ca.plan_id WHERE ca.activation_id=alarms.alarm_id AND cp.device_id<>?)
+    const rows=await env.ALARM_DB.prepare(`SELECT *,${dailyAlarmMetadata} FROM alarms WHERE ((fire_at_epoch_ms BETWEEN ? AND ?) OR (canceled=1 AND updated_at>=?))
+        AND ${ownsAlarm} AND ${dailyAlarmNegotiated}
         ORDER BY fire_at_epoch_ms ASC,alarm_id ASC LIMIT 500`)
-      .bind(earliest,latest,new Date(earliest).toISOString(),keyId).all<Record<string,unknown>>();
+      .bind(earliest,latest,new Date(earliest).toISOString(),keyId,daily?1:0).all<Record<string,unknown>>();
     const desired=rows.results.map(a=>desiredJson(a));
-    return json({version:"1",desired});
+    const response=json({version:"1",desired});
+    if (env.CAPACITY_MONITOR_ENABLED === "true" && request.headers.get("X-Alarm-Capacity-Client")==="1") {
+      response.headers.set("X-Alarm-Capacity",await capacityForPhone(env).catch(()=>"stale"));
+    }
+    return response;
   }
   if(url.pathname==="/v1/device/scheduled-actions"&&request.method==="GET"){
     const earliest=Date.now()-7*86_400_000;const latest=Date.now()+7*86_400_000;
@@ -189,10 +219,10 @@ export async function deviceRoute(request:Request,env:Env,ctx?:ExecutionContext)
   if(url.pathname==="/v1/device/schedule"&&request.method==="GET"){
     const from=Date.parse(url.searchParams.get("from")??"");const to=Date.parse(url.searchParams.get("to")??"");
     if(!Number.isFinite(from)||!Number.isFinite(to)||to<from||to-from>93*86_400_000)return json({error:"invalid_schedule_range"},400);
-    const rows=await env.ALARM_DB.prepare(`SELECT * FROM alarms WHERE fire_at_epoch_ms BETWEEN ? AND ?
-        AND NOT EXISTS(SELECT 1 FROM conditional_activations ca JOIN conditional_plans cp ON cp.plan_id=ca.plan_id WHERE ca.activation_id=alarms.alarm_id AND cp.device_id<>?)
+    const rows=await env.ALARM_DB.prepare(`SELECT *,${dailyAlarmMetadata} FROM alarms WHERE fire_at_epoch_ms BETWEEN ? AND ?
+        AND ${ownsAlarm} AND ${dailyAlarmNegotiated}
         ORDER BY fire_at_epoch_ms ASC,alarm_id ASC LIMIT 500`)
-      .bind(from,to,keyId).all<Record<string,unknown>>();
+      .bind(from,to,keyId,daily?1:0).all<Record<string,unknown>>();
     const virtual=await expandSeriesWindow(env,from,to);
     const keyed=new Map<string,Record<string,unknown>>();
     for(const row of virtual)keyed.set(`${row.series_id}:${row.occurrence_local_date}`,row as unknown as Record<string,unknown>);
@@ -203,12 +233,12 @@ export async function deviceRoute(request:Request,env:Env,ctx?:ExecutionContext)
   if(url.pathname==="/v1/device/search"&&request.method==="GET"){
     const q=(url.searchParams.get("q")??"").trim();if(q.length<2||q.length>100)return json({error:"invalid_search_query"},400);
     const pattern=`%${q.replace(/\\/g,"\\\\").replace(/%/g,"\\%").replace(/_/g,"\\_")}%`;
-    const rows=await env.ALARM_DB.prepare(`SELECT * FROM alarms WHERE canceled=0 AND
+    const rows=await env.ALARM_DB.prepare(`SELECT *,${dailyAlarmMetadata} FROM alarms WHERE canceled=0 AND
       (label LIKE ? ESCAPE '\\' COLLATE NOCASE OR COALESCE(notes,'') LIKE ? ESCAPE '\\' COLLATE NOCASE OR COALESCE(note_title,'') LIKE ? ESCAPE '\\' COLLATE NOCASE OR
        COALESCE(location,'') LIKE ? ESCAPE '\\' COLLATE NOCASE OR COALESCE(recurrence_summary,'') LIKE ? ESCAPE '\\' COLLATE NOCASE OR
        COALESCE(occurrence_local_date,'') LIKE ? ESCAPE '\\' COLLATE NOCASE)
-      AND NOT EXISTS(SELECT 1 FROM conditional_activations ca JOIN conditional_plans cp ON cp.plan_id=ca.plan_id WHERE ca.activation_id=alarms.alarm_id AND cp.device_id<>?)
-      ORDER BY fire_at_epoch_ms ASC,alarm_id ASC LIMIT 100`).bind(pattern,pattern,pattern,pattern,pattern,pattern,keyId).all<Record<string,unknown>>();
+      AND ${ownsAlarm} AND ${dailyAlarmNegotiated}
+      ORDER BY fire_at_epoch_ms ASC,alarm_id ASC LIMIT 100`).bind(pattern,pattern,pattern,pattern,pattern,pattern,keyId,daily?1:0).all<Record<string,unknown>>();
     return json({version:"1",desired:rows.results.map(a=>desiredJson(a))});
   }
   if(url.pathname==="/v1/device/reminder"&&request.method==="POST"){
@@ -238,7 +268,9 @@ export async function deviceRoute(request:Request,env:Env,ctx?:ExecutionContext)
     if(p.version!=="1"||typeof p.acknowledgement_id!=="string"||typeof p.alarm_id!=="string"||!Number.isSafeInteger(p.revision)||typeof p.state!=="string"||!STATES.has(p.state)||typeof p.observed_at!=="string"||!Number.isFinite(Date.parse(p.observed_at)))return json({error:"invalid_report"},400);
     if(p.state==="snoozed"&&(typeof p.snoozed_until!=="string"||!Number.isFinite(Date.parse(p.snoozed_until))||!Number.isSafeInteger(p.snooze_count)||Number(p.snooze_count)<1||Number(p.snooze_count)>1000))return json({error:"invalid_snooze_report"},400);
     if(p.state==="dismissed"&&p.snooze_count!==undefined&&(!Number.isSafeInteger(p.snooze_count)||Number(p.snooze_count)<0||Number(p.snooze_count)>1000))return json({error:"invalid_dismissal_report"},400);
-    const owner=await env.ALARM_DB.prepare("SELECT cp.device_id FROM conditional_activations ca JOIN conditional_plans cp ON cp.plan_id=ca.plan_id WHERE ca.activation_id=?").bind(p.alarm_id).first<{device_id:string}>();
+    const owner=await env.ALARM_DB.prepare(`SELECT owner.device_id,EXISTS(SELECT 1 FROM conditional_daily_occurrences o
+      WHERE o.alarm_id=owner.alarm_id) AS daily FROM conditional_alarm_owners owner WHERE owner.alarm_id=?`)
+      .bind(p.alarm_id).first<{device_id:string;daily:number}>();
     if(owner&&owner.device_id!==keyId)return json({error:"conditional_device_mismatch"},403);
     const alarm=await env.ALARM_DB.prepare("SELECT revision FROM alarms WHERE alarm_id=?").bind(p.alarm_id).first<{revision:number}>();if(!alarm)return json({error:"unknown_alarm"},404);
     const duplicate=Boolean(await env.ALARM_DB.prepare("SELECT 1 AS found FROM alarm_history WHERE acknowledgement_id=?").bind(p.acknowledgement_id).first());
@@ -248,6 +280,8 @@ export async function deviceRoute(request:Request,env:Env,ctx?:ExecutionContext)
       env.ALARM_DB.prepare("INSERT INTO alarm_history(alarm_id,revision,state,observed_at,acknowledgement_id,detail,snoozed_until,snooze_count) VALUES(?,?,?,?,?,?,?,?)").bind(p.alarm_id,p.revision,p.state,p.observed_at,p.acknowledgement_id,p.error_detail??p.error_code??null,p.state==="snoozed"?p.snoozed_until:null,p.state==="snoozed"||p.state==="dismissed"?p.snooze_count??null:null),
       env.ALARM_DB.prepare("DELETE FROM alarm_history WHERE alarm_id=? AND sequence NOT IN (SELECT sequence FROM alarm_history WHERE alarm_id=? ORDER BY sequence DESC LIMIT 1000)").bind(p.alarm_id,p.alarm_id),
     ];
+    if(p.state==='fired'&&owner?.daily&&Date.parse(p.observed_at)<=Date.now()+5*60_000)
+      writes.push(...recordDailyAlarmFire(env,p.alarm_id,Number(p.revision),Date.parse(p.observed_at),new Date().toISOString()));
     if(p.state==="snoozed")writes.push(env.ALARM_DB.prepare("UPDATE alarms SET snoozed_until=?,snooze_count=? WHERE alarm_id=? AND revision=? AND snooze_count<=?").bind(p.snoozed_until,p.snooze_count,p.alarm_id,p.revision,p.snooze_count));
     if(["fired","dismissed","cancelled","failed"].includes(String(p.state)))writes.push(env.ALARM_DB.prepare("UPDATE alarms SET snoozed_until=NULL WHERE alarm_id=? AND revision=? AND ? >= COALESCE((SELECT MAX(observed_at) FROM alarm_history WHERE alarm_id=? AND revision=? AND state='snoozed'),'')").bind(p.alarm_id,p.revision,p.observed_at,p.alarm_id,p.revision));
     await env.ALARM_DB.batch(writes);ctx?.waitUntil(processSheetOutbox(env).catch(()=>undefined));}
@@ -336,7 +370,8 @@ export async function deviceRoute(request:Request,env:Env,ctx?:ExecutionContext)
 
 function desiredJson(a:Record<string,unknown>){
   const metadata={series_id:String(a.series_id??""),occurrence_local_date:String(a.occurrence_local_date??""),calendar_event_id:String(a.calendar_event_id??""),calendar_instance_start_ms:String(a.calendar_instance_start_ms??""),calendar_lead_minutes:String(a.calendar_lead_minutes??""),calendar_link_mode:String(a.calendar_link_mode??""),virtual_occurrence:String(Boolean(a.virtual_occurrence)),entity_kind:String(a.entity_kind??"reminder"),duration_minutes:String(a.duration_minutes??0),all_day:String(Boolean(a.all_day)),notes:String(a.notes??""),notes_is_null:String(a.notes===null||a.notes===undefined),note_title:String(a.note_title??""),note_title_is_null:String(a.note_title===null||a.note_title===undefined),notes_preview:String(a.notes_preview??"body"),location:String(a.location??""),priority_level:String(a.priority_level??1),priority_model:"normal_high_v1"};
-  return {alarm_id:a.alarm_id,revision:a.revision,fire_at:a.fire_at,fire_at_epoch_ms:a.fire_at_epoch_ms,display_timezone:a.display_timezone,label:a.label,mode:a.mode,alert_policy:a.alert_policy,created_at:a.created_at,updated_at:a.updated_at,canceled:Boolean(a.canceled),canceled_at:a.canceled_at,metadata};
+  return {alarm_id:a.alarm_id,revision:a.revision,fire_at:a.fire_at,fire_at_epoch_ms:a.fire_at_epoch_ms,display_timezone:a.display_timezone,label:a.label,mode:a.mode,alert_policy:a.alert_policy,created_at:a.created_at,updated_at:a.updated_at,canceled:Boolean(a.canceled),canceled_at:a.canceled_at,
+    metadata:{...metadata,...(typeof a.daily_cycle==='string'?{daily_cycle:a.daily_cycle}:{})}};
 }
 
 function controlError(error:unknown){

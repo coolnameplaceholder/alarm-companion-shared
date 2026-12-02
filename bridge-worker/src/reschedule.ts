@@ -1,5 +1,6 @@
 import { dateAt, parseDate, resolveLocalTime } from "./recurrence.ts";
 import type { Env } from "./types.ts";
+import {rejectManagedDailyAlarm} from "./daily-ownership.ts";
 
 export interface RescheduleInput {
   request_id:string;
@@ -22,6 +23,7 @@ function addCalendarYears(date:string,years:number):string{
 
 export async function rescheduleAlarm(env:Env,input:RescheduleInput,now=Date.now()) {
   if(!/^[0-9a-f-]{36}$/i.test(input.request_id)||!/^[0-9a-f-]{36}$/i.test(input.alarm_id))throw new Error("invalid_identity");
+  await rejectManagedDailyAlarm(env,input.alarm_id);
   if(!/^\d{4}-\d{2}-\d{2}$/.test(input.target_local_date)||!/^([01]\d|2[0-3]):[0-5]\d$/.test(input.target_time_local))throw new Error("invalid_local_datetime");
   try{parseDate(input.target_local_date);new Intl.DateTimeFormat("en",{timeZone:input.timezone}).format(0);}catch{throw new Error("invalid_timezone_or_date");}
   const today=dateAt(now,input.timezone);

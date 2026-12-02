@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import {deviceRoute} from "../src/device.ts";
 import {mutateAlarm} from "../src/ledger.ts";
 import {getStats} from "../src/activity.ts";
-import {conditionalActivationId} from "../src/conditional.ts";
+import {conditionalActivationId,getConditional} from "../src/conditional.ts";
+import {MAX_DEVICE_BODY_BYTES} from "../src/constants.ts";
 import {sqliteEnv} from "./sqlite-d1.ts";
 
 type Fixture=ReturnType<typeof sqliteEnv>;
@@ -19,7 +20,7 @@ async function signed(env:Fixture,who:{id:string;secret:Uint8Array},path:string,
  const canonical=["alarm-auth-v1",method,path,who.id,timestamp,nonce,hex(digest)].join("\n");
  const key=await crypto.subtle.importKey("raw",who.secret.buffer as ArrayBuffer,{name:"HMAC",hash:"SHA-256"},false,["sign"]);
  const signature=hex(await crypto.subtle.sign("HMAC",key,new TextEncoder().encode(canonical)));
- const request=new Request(url,{method,headers:{"X-Alarm-Auth-Version":"1","X-Alarm-Key-Id":who.id,"X-Alarm-Timestamp":timestamp,"X-Alarm-Nonce":nonce,"X-Alarm-Signature":signature},body:method==="GET"?undefined:wireValue===undefined?body:JSON.stringify(wireValue)});
+ const request=new Request(url,{method,headers:{"X-Alarm-Capacity-Client":"1","X-Alarm-Auth-Version":"1","X-Alarm-Key-Id":who.id,"X-Alarm-Timestamp":timestamp,"X-Alarm-Nonce":nonce,"X-Alarm-Signature":signature},body:method==="GET"?undefined:wireValue===undefined?body:JSON.stringify(wireValue)});
  return (await deviceRoute(request,env))!;
 }
 const definition={schema:"conditional_plan.v1",label:"Walk",timezone:"UTC",mode:"dry_run",stages:[{stage_id:"walk",windows:{kind:"always"},condition:{kind:"sustained_activity",activity:"WALKING"}}]};
@@ -108,6 +109,35 @@ test("signed context create, update, cancel and place configure enforce versions
  assert.equal(cancel.status,200);env.sqlite.close();
 });
 
+test("diagnostic uploads retain the existing body cap and designated-phone authentication",async()=>{
+ const env=sqliteEnv(),owner=await device(env),other=await device(env);
+ try{
+  const created=await signed(env,owner,"/v1/device/conditional-create","POST",{version:"1",request_id:crypto.randomUUID(),definition});
+  assert.equal(created.status,200);
+  const plan=await created.json() as {plan_id:string;grant_id:string;definition_hash:string};
+  const at=Date.now(),path="/v1/device/conditional-reports",observed_at=new Date(at).toISOString();
+  const applied={plan_id:plan.plan_id,grant_id:plan.grant_id,device_sequence:1,kind:"applied",revision:1,definition_hash:plan.definition_hash,payload:{canceled:false,mode:"dry_run"},observed_at};
+  const trace={...applied,device_sequence:2,kind:"diagnostic",payload:{schema:1,revision:1,started_at:at,updated_at:at,dropped:0,
+    summary:{provider_state:"pending"},records:[{at,code:"registration_changed",result:"registered"}]}};
+  const send=(who:typeof owner,events:unknown[])=>signed(env,who,path,"POST",{version:"1",events});
+  const unsigned=await deviceRoute(new Request(`https://example.test${path}`,{method:"POST",body:JSON.stringify({version:"1",events:[trace]})}),env);
+  assert.equal(unsigned?.status,401);
+  assert.equal((await signed(env,owner,path,"POST",{events:"x".repeat(MAX_DEVICE_BODY_BYTES)})).status,413);
+  assert.equal((await send(owner,[applied])).status,200);
+  for(const events of [[trace],[{...trace,payload:{...trace.payload,summary:{provider_state:"active"}}}]]){
+    const denied=await send(other,events);
+    assert.equal(denied.status,409);
+    assert.deepEqual(await denied.json(),{error:"grant_not_authorized"});
+  }
+  assert.equal((await send(owner,[trace])).status,200);
+  assert.equal((await send(owner,[trace])).status,200);
+  const denied=await send(other,[trace]);
+  assert.deepEqual(await denied.json(),{error:"grant_not_authorized"});
+  assert.equal((await getConditional(env,plan.plan_id)).location_diagnostics?.records[0]?.result,"registered");
+  assert.equal((await getConditional(env,plan.plan_id)).phone?.device_sequence,2);
+ }finally{env.sqlite.close();}
+});
+
 test("live contextual activation is visible and reportable only by its designated phone",async()=>{
  const env=sqliteEnv(),owner=await device(env),other=await device(env);
  const plan=crypto.randomUUID(),activation=crypto.randomUUID(),grant=crypto.randomUUID(),fire=new Date(Date.now()+60_000).toISOString();
@@ -142,6 +172,15 @@ test("offline contextual fire remains historical after remote cancel and only it
  assert.equal((await signed(env,owner,"/v1/device/conditional-reports","POST",{version:"1",events:[trigger]})).status,200);
  const tombstone=env.sqlite.prepare("SELECT revision,canceled,fire_at FROM alarms WHERE alarm_id=?").get(activation) as {revision:number;canceled:number;fire_at:string};
  assert.equal(tombstone.revision,2);assert.equal(tombstone.canceled,1);assert.equal(tombstone.fire_at,fire);
+ const delivery={...applied,device_sequence:3,kind:"delivery",payload:{result:"scheduled"}};
+ const at=Date.now(),trace={...applied,device_sequence:4,kind:"diagnostic",payload:{schema:1,revision:1,started_at:at,updated_at:at,dropped:0,summary:{},
+  records:[{at,code:"alarm_scheduled",result:"scheduled"}]}};
+ assert.equal((await signed(env,owner,"/v1/device/conditional-reports","POST",{version:"1",events:[delivery,trace]})).status,200);
+ assert.deepEqual(env.sqlite.prepare("SELECT revision,canceled,fire_at FROM alarms WHERE alarm_id=?").get(activation),tombstone);
+ const scheduled=await getConditional(env,plan.plan_id);
+ assert.equal(scheduled.delivery?.dispatch_report?.result,"scheduled");
+ assert.equal(scheduled.delivery?.desired_fire_at,fire);
+ assert.deepEqual(scheduled.delivery?.phone_observations,[]);
  const desired=await (await signed(env,owner,"/v1/device/desired")).json() as {desired:Array<{alarm_id:string;canceled:boolean}>};
  assert.equal(desired.desired.find(row=>row.alarm_id===activation)?.canceled,true);
  const report={version:"1",acknowledgement_id:crypto.randomUUID(),alarm_id:activation,revision:1,state:"fired",observed_at:new Date().toISOString()};
@@ -150,9 +189,30 @@ test("offline contextual fire remains historical after remote cancel and only it
  assert.equal(first.duplicate,false);assert.equal(first.accepted_as_latest,false);
  const retry=await (await signed(env,owner,"/v1/device/reports","POST",report)).json() as {duplicate:boolean};assert.equal(retry.duplicate,true);
  assert.equal((env.sqlite.prepare("SELECT count(*) AS n FROM alarm_history WHERE alarm_id=? AND revision=1 AND state='fired'").get(activation) as {n:number}).n,1);
+ const output={...report,acknowledgement_id:crypto.randomUUID(),state:"sound_started",error_detail:"Detail excluded from plan evidence"};
+ assert.equal((await signed(env,owner,"/v1/device/reports","POST",output)).status,200);
+ const observations=(await getConditional(env,plan.plan_id)).delivery?.phone_observations;
+ assert.deepEqual(observations?.map(row=>({...row})),[
+  {revision:1,state:"sound_started",observed_at:output.observed_at},
+  {revision:1,state:"fired",observed_at:report.observed_at},
+ ]);
  const from=encodeURIComponent(new Date(Date.now()-60_000).toISOString()),to=encodeURIComponent(new Date(Date.now()+60_000).toISOString());
  const activity=await (await signed(env,owner,`/v1/device/activity?entity_id=${activation}&from=${from}&to=${to}`)).json() as {events:Array<{action:string;revision:number}>};
  assert.equal(activity.events.filter(event=>event.action==="fire"&&event.revision===1).length,1);
  assert.equal((env.sqlite.prepare("SELECT revision,canceled FROM alarms WHERE alarm_id=?").get(activation) as {revision:number;canceled:number}).canceled,1);
  env.sqlite.close();
+});
+
+test("a signed schedule check carries private capacity and a confirmed D1 limit reaches the phone",async t=>{
+  const env=sqliteEnv(),who=await device(env),at=Date.now(),day=new Date(at).toISOString().slice(0,10);
+  t.after(()=>env.sqlite.close());
+  Object.assign(env,{CAPACITY_MONITOR_ENABLED:"true",OAUTH_KV:{get:async()=>({at,day,level:"warning",metric:"writes",percent:79,minutesLeft:95})}});
+  const ok=await signed(env,who,"/v1/device/desired");assert.equal(ok.status,200);
+  assert.match(ok.headers.get("X-Alarm-Capacity")??"",/^warning,/);
+  const unpaired=await deviceRoute(new Request("https://example.test/v1/device/desired"),env);
+  assert.equal(unpaired?.headers.get("X-Alarm-Capacity"),null);
+  const fault=new Error("D1_ERROR: Your account has exceeded D1's free tier daily row read limit.");
+  const broken={...env,ALARM_DB:{prepare(){throw fault;}} as unknown as D1Database};
+  const blocked=await signed(broken,who,"/v1/device/desired");assert.equal(blocked.status,503);
+  assert.equal(blocked.headers.get("X-Alarm-Capacity"),"blocked");
 });

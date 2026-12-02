@@ -8,6 +8,10 @@ export interface AuthProps {
 }
 
 export interface Env {
+  CAPACITY_MONITOR_ENABLED?: string;
+  CAPACITY_ACCOUNT_ID?: string;
+  CAPACITY_ANALYTICS_TOKEN?: string;
+  CAPACITY_ACKNOWLEDGED_DAY?: string;
   /** General release gate: omitted/false disables unrestricted contextual output. */
   CONDITIONAL_LIVE_ENABLED?: string;
   /** Narrow release gate: only one always-window sustained WALKING stage. */

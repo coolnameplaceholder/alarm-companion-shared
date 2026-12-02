@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import test, { beforeEach } from "node:test";
 import { sqliteEnv } from "./sqlite-d1.ts";
 import { mutateAlarm } from "../src/ledger.ts";
 import { googleIdentityAccepted, processSheetOutbox, repairSheetMirror, sheetConfigured } from "../src/sheets.ts";
 import { createSeries } from "../src/series.ts";
 import { rescheduleAlarm } from "../src/reschedule.ts";
 import { GOOGLE_AUTHORIZED_EMAIL } from "../src/instance-config.ts";
+
+// The ledger clock and the simulated delivery windows must describe the same day.
+beforeEach(t => t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-12-01T00:00:00Z") }));
 
 async function fixture(){
   const env=sqliteEnv();

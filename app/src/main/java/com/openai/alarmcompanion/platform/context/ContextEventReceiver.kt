@@ -32,7 +32,12 @@ object ActivityResultBatch {
 object ContextActivityPipeline {
     fun accept(context:Context,registration:Long,observations:List<MotionObservation>) {
         val c=context.applicationContext
-        val rows=ConditionalRuntime.store(c).all().filter{ContextSensorRegistry.eligibleMode(it.mode,it.definitionJson)&&!it.canceled&&!it.consumed}
+        // Daily children use only location evidence. Shared activity cues below still guide the location watch.
+        val rows=ConditionalRuntime.store(c).all().filter{
+            !it.canceled&&!it.consumed&&
+                runCatching{!JSONObject(it.definitionJson).has("daily_cycle")}.getOrDefault(true)&&
+                ContextSensorRegistry.eligibleMode(it.mode,it.definitionJson)
+        }
         val received=SystemClock.elapsedRealtime();val now=ContextClock.wall()
         if(registration!=ContextSensorRegistry.registrationGeneration(c)){
             rows.forEach{ContextDiagnostics.evidence(c,it.planId,false,"wrong_generation");if(ContextConditionTest.isWaiting(c,it.planId))ConditionTestDiagnostics.evidence(c,it.planId,false,"wrong_generation")};return
@@ -60,6 +65,7 @@ object ContextActivityPipeline {
             if(testing)ContextConditionTest.acceptBatch(c,row.planId,evidence)else ConditionalRuntime.coordinator(c).acceptBatch(row.planId,evidence)
         }
         val fresh=observations.filter{it.elapsed>=0&&it.confidence in 0..100&&received-it.elapsed in 0..WalkingEpisode.MAX_DELIVERY_AGE_MS}
+        if(ContextSensorRegistry.needsLocation(c))fresh.maxByOrNull{it.elapsed}?.let{ContextConfirmationService.motion(it)}
         if(fresh.any{it.transition==null})ContextSensorRegistry.freshActivity(c,registration,received)
         val activityStart=observations.any{it.transition=="enter"&&it.activity in setOf(ContextActivity.WALKING,ContextActivity.IN_VEHICLE)&&received-it.elapsed in 0..WalkingEpisode.MAX_DELIVERY_AGE_MS}
         val rawCue=fresh.any{it.transition==null&&((it.activity==ContextActivity.WALKING&&it.confidence>=50)||
@@ -67,18 +73,23 @@ object ContextActivityPipeline {
         if((activityStart||rawCue) && ContextSensorRegistry.sensingEnabled(c))ContextSensorRegistry.beginVerification(c)
         else ContextSensorRegistry.reconcile(c)
         if(ContextSensorRegistry.needsLocation(c)&&observations.any{it.activity in setOf(ContextActivity.WALKING,ContextActivity.IN_VEHICLE)&&received-it.elapsed in 0..WalkingEpisode.MAX_DELIVERY_AGE_MS})ContextSensorRegistry.requestBaseline(c)
-        ContextReceiptWake.enqueue(c,force=false)
+        // Routine observations travel with the next sync. State transitions wake it directly.
     }
 }
 
 class ContextEventReceiver:BroadcastReceiver() {
     override fun onReceive(context:Context,intent:Intent){
-        if(intent.action !in setOf(ContextSensorRegistry.ACTION_ACTIVITY,ContextSensorRegistry.ACTION_GEOFENCE)||!ContextSensorRegistry.sensingEnabled(context))return
-        val registration=intent.data?.pathSegments?.firstOrNull()?.toLongOrNull()?:return
-        if(registration!=ContextSensorRegistry.registrationGeneration(context)){ContextActivityPipeline.accept(context,registration,emptyList());ContextDiagnostics.event(context,"old_registration_callback");return}
+        val action=intent.action ?: return
+        if(action !in setOf(ContextSensorRegistry.ACTION_ACTIVITY, ContextSensorRegistry.ACTION_GEOFENCE,
+                ContextSensorRegistry.ACTION_PASSIVE_LOCATION)||!ContextSensorRegistry.sensingEnabled(context))return
+        val token=intent.data?.pathSegments?.firstOrNull() ?: return
         val pending=goAsync()
         executor.execute{try{
-            if(intent.action==ContextSensorRegistry.ACTION_ACTIVITY){
+            if(action==ContextSensorRegistry.ACTION_ACTIVITY){
+                val registration=token.toLongOrNull() ?: return@execute
+                if(registration!=ContextSensorRegistry.registrationGeneration(context)){
+                    ContextActivityPipeline.accept(context,registration,emptyList());ContextDiagnostics.event(context,"old_registration_callback");return@execute
+                }
                 val observations=mutableListOf<MotionObservation>()
                 val results=ActivityResultBatch.extract(intent)
                 for(result in results){
@@ -92,19 +103,55 @@ class ContextEventReceiver:BroadcastReceiver() {
                 }
                 if(observations.isNotEmpty())ContextActivityPipeline.accept(context,registration,observations)
                 // Only transition callbacks supply the background-start exemption.
-                if(ActivityTransitionResult.hasResult(intent)&&ContextSensorRegistry.needsLocation(context))startConfirmation(context)
-            }else{
-                val event=GeofencingEvent.fromIntent(intent)
-                if(event?.hasError()==true)ContextDiagnostics.event(context,"geofence_callback_failed")
-                else if(event!=null)startConfirmation(context)
+                val transitions=observations.filter{it.transition!=null && SystemClock.elapsedRealtime()-it.elapsed in 0..WalkingEpisode.MAX_DELIVERY_AGE_MS}
+                if(transitions.isNotEmpty()) ContextConfirmationService.start(context,"activity_transition",moving=transitions.any{
+                    it.transition=="enter" && it.activity in setOf(ContextActivity.WALKING,ContextActivity.RUNNING,ContextActivity.IN_VEHICLE)
+                },eventElapsed=transitions.maxOf{it.elapsed})
+            }else if(action==ContextSensorRegistry.ACTION_GEOFENCE){
+                val registration=token.toLongOrNull() ?: return@execute
+                if(intent.data?.authority!="place-registration")return@execute
+                val event=GeofencingEvent.fromIntent(intent) ?: return@execute
+                if(event.hasError()) ContextGeofences.failureFromCallback(context,registration,event.errorCode)
+                else ContextGeofencePipeline.accept(context, registration, event.geofenceTransition,
+                    event.triggeringGeofences.orEmpty().map{it.requestId}.toSet(), event.triggeringLocation)
+            }else if(ContextLocationFallback.accepts(context,token)){
+                ConditionalRuntime.coordinator(context).tick()
+                LocationResult.extractResult(intent)?.locations?.forEach{ContextConfirmationService.observe(context,it,"passive")}
             }
-        }catch(_:Exception){ContextDiagnostics.event(context,"activity_callback_failed")}
+        }catch(_:Exception){ContextDiagnostics.event(context,if(action==ContextSensorRegistry.ACTION_ACTIVITY)"activity_callback_failed" else "location_callback_failed")}
         finally{pending.finish()}}
     }
     private fun kind(value:Int)=when(value){DetectedActivity.WALKING->ContextActivity.WALKING;DetectedActivity.ON_FOOT->ContextActivity.ON_FOOT;DetectedActivity.STILL->ContextActivity.STILL;DetectedActivity.RUNNING->ContextActivity.RUNNING;DetectedActivity.IN_VEHICLE->ContextActivity.IN_VEHICLE;else->ContextActivity.UNKNOWN}
-    private fun startConfirmation(c:Context){
-        if(!ContextSensorRegistry.hasLocationPermission(c)||!ContextSensorRegistry.needsLocation(c))return
-        runCatching{c.startForegroundService(Intent(c,ContextConfirmationService::class.java))}.onFailure{ContextDiagnostics.event(c,"location_service_restricted")}
-    }
     companion object{private val executor=Executors.newSingleThreadExecutor()}
+}
+
+internal object ContextGeofencePipeline {
+    fun accept(c:Context, registration:Long, transition:Int, ids:Set<String>, fix:android.location.Location?) {
+        val fields=JSONObject().put("source","geofence").put("generation",registration)
+        if(!ContextGeofences.current(c,registration)) {
+            LocationTrace.recordAll(c,"geofence_callback",fields.put("reason","wrong_generation"));return
+        }
+        val direction=when(transition) {
+            Geofence.GEOFENCE_TRANSITION_ENTER->"enter"
+            Geofence.GEOFENCE_TRANSITION_EXIT->"exit"
+            Geofence.GEOFENCE_TRANSITION_DWELL->"dwell"
+            else->null
+        }
+        if(direction==null) {
+            LocationTrace.recordAll(c,"geofence_callback",fields.put("reason","invalid_transition"));return
+        }
+        val targets=ContextGeofences.matchingTargets(c,ids)
+        if(targets.isEmpty()) {
+            LocationTrace.recordAll(c,"geofence_callback",fields.put("callback",direction).put("reason","unknown_fence"));return
+        }
+        if(!ContextSensorRegistry.hasLocationPermission(c))return
+        // Android may deliver the transition before the inexact eligibility wake.
+        ConditionalRuntime.coordinator(c).tick()
+        targets.filter{it.crossing}.forEach{target->
+            LocationTrace.record(c,target.row.planId,"geofence_callback",fields.put("callback",direction).put("result","received"))
+        }
+        ContextConfirmationService.start(c,"geofence",ids,direction,
+            eventElapsed=fix?.elapsedRealtimeNanos?.div(1_000_000) ?: SystemClock.elapsedRealtime())
+        if(fix!=null) ContextConfirmationService.observe(c,fix,"geofence",ids)
+    }
 }

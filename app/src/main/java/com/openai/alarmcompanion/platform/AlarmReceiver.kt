@@ -3,6 +3,7 @@ package com.openai.alarmcompanion.platform
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.os.UserManager
 import com.openai.alarmcompanion.ServiceLocator
 import com.openai.alarmcompanion.core.AlarmMutationLocks
 import com.openai.alarmcompanion.core.AlarmEventType
@@ -16,22 +17,32 @@ class AlarmReceiver : BroadcastReceiver() {
             recoverOutput(context)
             return
         }
-        if (intent.action != ACTION_FIRE) return
+        val arrival = intent.action == DailyArrivalWake.ACTION
+        if (intent.action != ACTION_FIRE && !arrival) return
         val alarmId = intent.getStringExtra(AlarmIntentFactory.EXTRA_ALARM_ID) ?: return
         val revision = intent.getLongExtra(AlarmIntentFactory.EXTRA_REVISION, -1L)
         if (revision <= 0) return
+        val expectedAt = intent.getLongExtra(AlarmIntentFactory.EXTRA_EXPECTED_FIRE_AT,-1L).takeIf { it > 0L }
+        if (arrival && expectedAt == null) return
 
         val pending = goAsync()
         EXECUTOR.execute {
             try {
+                var dailyFirstFire = false
                 AlarmMutationLocks.withAlarmLock(alarmId) {
                     val store = ServiceLocator.store(context)
-                    when (store.markFiredIfCurrent(alarmId, revision, System.currentTimeMillis())) {
+                    val now = System.currentTimeMillis()
+                    val decision = if (arrival && expectedAt != null) store.markDailyArrivalFiredIfCurrent(alarmId,revision,now,expectedAt)
+                        else store.markScheduledFireIfCurrent(alarmId,revision,now,expectedAt)
+                    when (decision) {
                         FireDecision.ALLOW -> {
                             // Persist a process-independent recovery job before crossing the service boundary.
                             // If the process dies on the next instruction, WorkManager will retry from SQLite.
                             runCatching { AlarmOutputRecoveryWorker.arm(context) }
                             runCatching { AlarmOutputRecoveryAlarm.arm(context) }
+                            dailyFirstFire = store.dailyAlarm(alarmId,revision)?.firstFiredAtEpochMs == now
+                            if (arrival) runCatching { ServiceLocator.scheduler(context).cancel(alarmId) }
+                            else if (dailyFirstFire) runCatching { DailyArrivalWake.cancel(context,alarmId) }
                             // FIRED is committed in the local ledger first. Then synchronously attempt to
                             // journal the bridge observation before starting any sound/vibration output.
                             // Outbox failure may not suppress the actual alarm; reconciliation can backfill
@@ -45,6 +56,8 @@ class AlarmReceiver : BroadcastReceiver() {
                         else -> Unit
                     }
                 }
+                if (dailyFirstFire && context.getSystemService(UserManager::class.java)?.isUserUnlocked == true)
+                    runCatching { com.openai.alarmcompanion.reconcile.ConditionalRuntime.coordinator(context).dailyAlarmFired(alarmId) }
             } finally {
                 pending.finish()
             }

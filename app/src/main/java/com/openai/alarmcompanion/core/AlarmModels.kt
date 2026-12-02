@@ -59,6 +59,25 @@ enum class RecoveryOutcome {
     MISSED
 }
 
+/** Authenticated linkage for one pre-armed daily arrival-or-cutoff alarm. */
+data class DailyCycleAlarm(
+    val routineId: String,
+    val cycleDate: String,
+    val cutoffAtEpochMs: Long
+)
+
+data class DailyAlarmCheckpoint(
+    val alarmId: String,
+    val revision: Long,
+    val cycle: DailyCycleAlarm,
+    val qualifiedAtEpochMs: Long? = null,
+    val earlyFireAtEpochMs: Long? = null,
+    val firstFiredAtEpochMs: Long? = null,
+    val suppressed: Boolean = false
+) {
+    companion object { const val MAX_EARLY_DELIVERY_AGE_MS = 120_000L }
+}
+
 data class ScheduleAlarmCommand(
     val alarmId: String,
     val revision: Long,
@@ -75,7 +94,8 @@ data class ScheduleAlarmCommand(
     /** 1 = Normal; 2 = High. Alert delivery remains an independent property. */
     val priorityLevel: Int = 1,
     val noteTitle: String? = null,
-    val notesPreview: String = "body"
+    val notesPreview: String = "body",
+    val dailyCycle: DailyCycleAlarm? = null
 ) {
     fun validate(nowEpochMs: Long): String? {
         if (alarmId.isBlank()) return "alarm_id_empty"
@@ -90,6 +110,8 @@ data class ScheduleAlarmCommand(
         if (notes != null && notes.length > 2000) return "invalid_notes"
         if (noteTitle != null && noteTitle.length > 200) return "invalid_note_title"
         if (notesPreview !in setOf("body", "title")) return "invalid_notes_preview"
+        if (dailyCycle != null && (mode != AlarmMode.VIBRATE || entityKind != ScheduleEntityKind.REMINDER ||
+                fireAtEpochMs != dailyCycle.cutoffAtEpochMs)) return "invalid_daily_cycle_alarm"
         return try {
             OneTimeAlarmTime.requireDisplayTimezone(displayTimezone)
             null

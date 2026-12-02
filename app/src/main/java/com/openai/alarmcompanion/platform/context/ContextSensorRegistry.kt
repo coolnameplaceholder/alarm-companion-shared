@@ -39,6 +39,7 @@ private class GoogleActivityBackend(private val c:Context):ActivitySensingBacken
 object ContextSensorRegistry {
     const val ACTION_ACTIVITY="com.openai.alarmcompanion.CONTEXT_ACTIVITY"
     const val ACTION_GEOFENCE="com.openai.alarmcompanion.CONTEXT_GEOFENCE"
+    const val ACTION_PASSIVE_LOCATION="com.openai.alarmcompanion.CONTEXT_PASSIVE_LOCATION"
     const val PREFS="context_sensing"
     const val OPT_IN="dry_run_opt_in"
     @Volatile internal var backendFactory:((Context)->ActivitySensingBackend)?=null
@@ -82,7 +83,7 @@ object ContextSensorRegistry {
         p.edit().putLong("bootstrap_retry",retry?:0).apply()
         if(retry!=null)ContextControlWake.schedule(c,ContextClock.wall()+maxOf(1,retry-SystemClock.elapsedRealtime()))
     }
-    fun retry(c:Context){c.getSharedPreferences(PREFS,Context.MODE_PRIVATE).edit().putLong("retry_at",0).remove("fingerprint").remove("bootstrap").apply();reconcile(c)}
+    fun retry(c:Context){c.getSharedPreferences(PREFS,Context.MODE_PRIVATE).edit().putLong("retry_at",0).remove("fingerprint").remove("bootstrap").apply();ContextGeofences.retry(c);ContextLocationFallback.retry(c);reconcile(c)}
     @Synchronized fun freshActivity(c:Context,registration:Long,receivedElapsed:Long){
         val p=c.getSharedPreferences(PREFS,Context.MODE_PRIVATE)
         if(registration!=registrationGeneration(c)||p.getString("registration_boot","")!=boot(c)||receivedElapsed !in 0..SystemClock.elapsedRealtime())return
@@ -96,15 +97,13 @@ object ContextSensorRegistry {
         ContextDiagnostics.event(c,"registration_failed");ContextReceiptWake.enqueue(c);ContextControlWake.schedule(c,ContextClock.wall()+delay)
         ConditionTestDiagnostics.registrations(c)
     }
-    fun requestBaseline(c:Context){
+    @Synchronized fun requestBaseline(c:Context){
         if(!sensingEnabled(c)||!hasLocationPermission(c)||!needsLocation(c))return
+        if(hasPlaceCrossingInterest(c)){ContextLocationFallback.reconcile(c);return}
         val p=c.getSharedPreferences(PREFS,Context.MODE_PRIVATE);val e=SystemClock.elapsedRealtime()
-        if(e-p.getLong("baseline_elapsed",-60_000)<60_000)return
-        p.edit().putLong("baseline_elapsed",e).apply()
-        // Crossing rules need a stable baseline, not one cached point. This
-        // bounded request does not assume background FGS admission and never
-        // synthesizes a crossing from Android's coarse geofence callback.
-        if(hasPlaceCrossingInterest(c)){ContextConfirmationService.requestBootstrap(c);return}
+        val boot=boot(c)
+        if(p.getString("baseline_boot",null)==boot && e-p.getLong("baseline_elapsed",-60_000) in 0 until 60_000)return
+        p.edit().putLong("baseline_elapsed",e).putString("baseline_boot",boot).apply()
         val request=CurrentLocationRequest.Builder().setPriority(Priority.PRIORITY_BALANCED_POWER_ACCURACY).setMaxUpdateAgeMillis(20_000).setDurationMillis(30_000).build()
         try{LocationServices.getFusedLocationProviderClient(c).getCurrentLocation(request,CancellationTokenSource().token).addOnSuccessListener{if(it!=null)ContextConfirmationService.observe(c,it)}.addOnFailureListener{ContextDiagnostics.event(c,"location_baseline_failed")}}catch(_:SecurityException){ContextDiagnostics.event(c,"location_baseline_permission_lost")}
     }
@@ -112,15 +111,9 @@ object ContextSensorRegistry {
         val condition=JSONObject(row.definitionJson).getJSONArray("stages").getJSONObject(if(ContextConditionTest.isWaiting(c,row.planId))ContextConditionTest.session(c,row.planId)!!.getInt("stage")else row.cursor.stageOrdinal).getJSONObject("condition")
         condition.getString("kind")!="place_enter"||ContextOutputRelease.gate().allowsDefinition(row.definitionJson)||ConditionalRuntime.store(c).place(condition.optString("place"),condition.optLong("place_revision"))?.optString("category")=="nearby"
     }.getOrDefault(false)
-    fun hasPlaceCrossingInterest(c:Context)=ConditionalRuntime.store(c).all().any{r->
-        !r.canceled&&!r.consumed&&!isPaused(c,r.planId)&&r.cursor.state==ContextState.ELIGIBLE&&
-            ContextOutputRelease.gate().allowsDefinition(r.definitionJson)&&runCatching{
-                JSONObject(r.definitionJson).getJSONArray("stages").getJSONObject(r.cursor.stageOrdinal)
-                    .getJSONObject("condition").getString("kind") in setOf("place_enter","place_exit")
-            }.getOrDefault(false)
-    }
+    fun hasPlaceCrossingInterest(c:Context)=ContextLocationPlans.targets(c).any{it.crossing}
     fun hasMotionInterest(c:Context)=ConditionalRuntime.store(c).all().any{r->!r.canceled&&!r.consumed&&eligibleMode(r.mode,r.definitionJson)&&(r.cursor.state==ContextState.ELIGIBLE||ContextConditionTest.isWaiting(c,r.planId))&&needsMotion(c,r)}
-    fun needsLocation(c:Context)=ConditionalRuntime.store(c).all().any{r->(!r.consumed&&!r.canceled&&r.cursor.state==ContextState.ELIGIBLE||ContextConditionTest.isWaiting(c,r.planId))&&runCatching{JSONObject(r.definitionJson).getJSONArray("stages").getJSONObject(if(ContextConditionTest.isWaiting(c,r.planId))ContextConditionTest.session(c,r.planId)!!.getInt("stage")else r.cursor.stageOrdinal).getJSONObject("condition").getString("kind") !in setOf("sustained_activity","walking_start")}.getOrDefault(false)}
+    fun needsLocation(c:Context)=ContextLocationPlans.targets(c).isNotEmpty()
     private fun retired(c:Context):List<Long> {val a=JSONArray(c.getSharedPreferences(PREFS,Context.MODE_PRIVATE).getString("retired_raw","[]"));return (0 until a.length()).map{a.getLong(it)}}
     @Synchronized private fun retiredDone(c:Context,generation:Long){
         val p=c.getSharedPreferences(PREFS,Context.MODE_PRIVATE)
@@ -147,6 +140,9 @@ object ContextSensorRegistry {
         }
         // Eligibility advances without any sensor event, including opt-in recovery.
         coordinator.tick()
+        ContextGeofences.reconcile(c)
+        ContextLocationFallback.reconcile(c)
+        ContextConfirmationService.targetsChanged()
         val rows=db.all().filter{!it.consumed&&!it.canceled&&eligibleMode(it.mode,it.definitionJson)&&it.cursor.state !in setOf(ContextState.EXHAUSTED,ContextState.CANCELED)&&(!isPaused(c,it.planId)||ContextConditionTest.isWaiting(c,it.planId))&&(it.cursor.state!=ContextState.UNAVAILABLE||ContextConditionTest.isWaiting(c,it.planId))}
         val p=c.getSharedPreferences(PREFS,Context.MODE_PRIVATE);val boot=boot(c);val previous=p.getLong("registration_generation",0)
         if(p.getString("service_process",null)!=processToken||p.getString("registration_boot",boot)!=boot){
@@ -168,9 +164,8 @@ object ContextSensorRegistry {
                 val pending=(retired(c)+previous).distinct().take(64)
                 p.edit().putString("retired_raw",JSONArray(pending).toString()).apply()
             }
-            p.edit().putString("fingerprint",fingerprint).putLong("registration_generation",generation).putString("registration_boot",boot).putString("transition_status","off").putString("raw_status","off").putString("geofence_status","off").putLong("raw_interval",0).putLong("retry_at",0).remove("watchdog_at").remove("last_fresh_raw_received").apply()
+            p.edit().putString("fingerprint",fingerprint).putLong("registration_generation",generation).putString("registration_boot",boot).putString("transition_status","off").putString("raw_status","off").putLong("raw_interval",0).putLong("retry_at",0).remove("watchdog_at").remove("last_fresh_raw_received").apply()
             runCatching{client.removeTransitions(pi(c,101,ACTION_ACTIVITY,previous))}
-            runCatching{LocationServices.getGeofencingClient(c).removeGeofences(pi(c,200,ACTION_GEOFENCE,previous))}
         }
         if(p.getLong("retry_at",0)<=SystemClock.elapsedRealtime())for(old in retired(c))runCatching{
             client.removeRaw(pi(c,100,ACTION_ACTIVITY,old),{retiredDone(c,old)},{failure(c,"raw_status",generation)})
@@ -234,21 +229,6 @@ object ContextSensorRegistry {
             if(check>SystemClock.elapsedRealtime())ContextControlWake.schedule(c,ContextClock.wall()+check-SystemClock.elapsedRealtime())
         }else if(!motionInterest)p.edit().remove("watchdog_at").remove("last_fresh_raw_received").apply()
         ConditionTestDiagnostics.registrations(c)
-        val places=linkedSetOf<Pair<String,Long>>()
-        rows.forEach{r->val stage=runCatching{JSONObject(r.definitionJson).getJSONArray("stages").getJSONObject(if(ContextConditionTest.isWaiting(c,r.planId))ContextConditionTest.session(c,r.planId)!!.getInt("stage")else r.cursor.stageOrdinal).getJSONObject("condition")}.getOrNull()?:return@forEach
-            for(name in listOf("place","property","road_exit")){val id=stage.optString(name);val rev=stage.optLong(name+"_revision");if(id.isNotEmpty()&&rev>0)places.add(id to rev)}}
-        if(p.getString("geofence_status","off")=="requested"&&SystemClock.elapsedRealtime()-p.getLong("geofence_requested_at",0)>30_000L)failure(c,"geofence_status",generation)
-        if(places.isNotEmpty()&&hasLocationPermission(c)&&sensingEnabled(c)&&p.getString("geofence_status","off") in setOf("off","failed")&&p.getLong("retry_at",0)<=SystemClock.elapsedRealtime()){
-            val fences=places.take(100).mapNotNull{(id,rev)->val place=db.place(id,rev)?:return@mapNotNull null;val center=place.getJSONObject("center")
-                Geofence.Builder().setRequestId("$id:$rev").setCircularRegion(center.getDouble("latitude"),center.getDouble("longitude"),place.getDouble("radius_m").toFloat()).setExpirationDuration(Geofence.NEVER_EXPIRE).setTransitionTypes(Geofence.GEOFENCE_TRANSITION_ENTER or Geofence.GEOFENCE_TRANSITION_EXIT).build()}
-            p.edit().putString("geofence_status","requested").putLong("geofence_requested_at",SystemClock.elapsedRealtime()).apply()
-            ContextControlWake.schedule(c,ContextClock.wall()+31_000L)
-            try{LocationServices.getGeofencingClient(c).addGeofences(GeofencingRequest.Builder().setInitialTrigger(0).addGeofences(fences).build(),pi(c,200,ACTION_GEOFENCE,generation))
-                .addOnSuccessListener{if(generation==registrationGeneration(c)){p.edit().putString("geofence_status","registered").apply();ContextDiagnostics.event(c,"geofence_registered")}}
-                .addOnFailureListener{failure(c,"geofence_status",generation)}
-            }catch(_:SecurityException){failure(c,"geofence_status",generation)}
-            requestBaseline(c)
-        }
         val retry=p.getLong("retry_at",0);if(retry>SystemClock.elapsedRealtime())ContextControlWake.schedule(c,ContextClock.wall()+retry-SystemClock.elapsedRealtime())
         val steps=ContextStepSensor.wanted(c)&&ContextStepSensor.available(c)
         if(!steps)ContextStepSensor.stop(c)

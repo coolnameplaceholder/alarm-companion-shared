@@ -11,9 +11,8 @@ class ContextReleaseGate(private val allEnabled: Boolean, private val walkingEna
     override fun allows(plan: ContextPlan): Boolean {
         if (allEnabled) return true
         val stage = plan.stages.singleOrNull() ?: return false
-        if (stage.windows !is ContextWindows.Always) return false
         val c = stage.condition
-        return (walkingEnabled && c.kind in setOf(ContextKind.SUSTAINED_ACTIVITY, ContextKind.WALKING_START)) ||
+        return (stage.windows is ContextWindows.Always && walkingEnabled && c.kind in setOf(ContextKind.SUSTAINED_ACTIVITY, ContextKind.WALKING_START)) ||
             (c.kind in setOf(ContextKind.PLACE_ENTER, ContextKind.PLACE_EXIT) && c.placeId?.lowercase() in placeIds && !c.allowAlreadyInside)
     }
 
@@ -22,10 +21,11 @@ class ContextReleaseGate(private val allEnabled: Boolean, private val walkingEna
         return runCatching {
             val stages = JSONObject(definition).getJSONArray("stages")
             val stage = stages.takeIf { it.length() == 1 }?.getJSONObject(0) ?: return@runCatching false
-            if (stage.getJSONObject("windows").getString("kind") != "always") return@runCatching false
+            val window = stage.getJSONObject("windows").getString("kind")
+            if (window !in setOf("always", "once", "recurring")) return@runCatching false
             val c = stage.getJSONObject("condition")
             when(c.getString("kind")) {
-                "sustained_activity", "walking_start" -> walkingEnabled && c.getString("activity") == "WALKING"
+                "sustained_activity", "walking_start" -> window == "always" && walkingEnabled && c.getString("activity") == "WALKING"
                 "place_enter", "place_exit" -> c.getString("place").lowercase() in placeIds &&
                     (!c.has("allow_already_inside") || c.get("allow_already_inside") == false)
                 else -> false

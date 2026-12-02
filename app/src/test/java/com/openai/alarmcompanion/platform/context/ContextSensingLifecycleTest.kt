@@ -74,6 +74,8 @@ internal object ContextSensingTestFixtures {
         val field = ConditionalRuntime.javaClass.getDeclaredField("storeInstance").apply { isAccessible = true }
         (field.get(null) as? SqliteConditionalStore)?.close()
         field.set(null, null)
+        // Robolectric reuses the process between tests. Clear the shared location motion hint.
+        ContextConfirmationService::class.java.getDeclaredField("motion").apply { isAccessible = true }.set(null, null)
         app.deleteDatabase("conditional_v1.db")
         preferenceFiles.forEach { app.getSharedPreferences(it, Context.MODE_PRIVATE).edit().clear().commit() }
         ContextSensorRegistry.backendFactory = null
@@ -97,7 +99,8 @@ internal object ContextSensingTestFixtures {
         planId: String = UUID.randomUUID().toString(),
         windows: JSONObject = JSONObject().put("kind", "always"),
         condition: JSONObject? = null,
-        place: JSONObject? = null
+        place: JSONObject? = null,
+        dailyCycle: JSONObject? = null
     ): String {
         val conditionJson = condition ?: JSONObject().put("kind", conditionKind).put("activity", "WALKING")
         val definition = JSONObject()
@@ -108,6 +111,7 @@ internal object ContextSensingTestFixtures {
                 .put("stage_id", "stage-1")
                 .put("windows", windows)
                 .put("condition", conditionJson)))
+            .apply { if (dailyCycle != null) put("daily_cycle", dailyCycle) }
         val row = JSONObject().put("plan_id", planId).put("desired_revision", 1)
             .put("definition_hash", "a".repeat(64)).put("grant_id", UUID.randomUUID().toString())
             .put("device_id", UUID.randomUUID().toString()).put("definition_json", definition.toString())

@@ -8,9 +8,121 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.json.JSONObject
+import java.time.Instant
 
 @RunWith(RobolectricTestRunner::class)
 class SqliteConditionalStoreTest {
+    private val placeHash = "a".repeat(64)
+    private val placePlan = ContextPlan("78215d12-a339-4d22-add4-2b049c2fc99f", 1, placeHash, "grant", "device",
+        "Fixture", null, "UTC", "calendar_only", listOf(ContextStage("arrival", 0, ContextWindows.Always(),
+            ContextCondition(ContextKind.PLACE_ENTER, "fixture", 1))))
+    private val placeDefinition = """{"schema":"conditional_plan.v1","label":"Fixture","timezone":"UTC","mode":"dry_run","delivery":{"calendar_only":true},"stages":[{"stage_id":"arrival","windows":{"kind":"always"},"condition":{"kind":"place_enter","place":"fixture","place_revision":1}}]}"""
+
+    private fun placeFix(cursor: ContextCursor, t: Long, epoch: Long, side: PlaceSide) =
+        ContextEvidence(EvidenceKind.PLACE,"fused",cursor.generation,cursor.bootId,t,t,epoch,placeHash,
+            "arrival","fixture",1,side,accuracyMeters=5f)
+
+    @Test fun originPersistsAfterMixedJournalEvictionAcrossDatabaseReopen() {
+        val context = RuntimeEnvironment.getApplication()
+        val name = "conditional_place_origin.db"
+        context.deleteDatabase(name)
+        val start = System.currentTimeMillis()
+        var offset = 0L
+        var store = SqliteConditionalStore(context, name)
+        fun coordinator() = ConditionalCoordinator(context, store, now = { start + offset }, elapsed = { offset })
+        try {
+            val original = coordinator()
+            assertTrue(original.apply(com.openai.alarmcompanion.reconcile.ConditionalProtocol.Desired(placePlan, placeDefinition, "dry_run")))
+            val cursor = store.get(placePlan.id)!!.cursor
+            original.accept(placePlan.id, placeFix(cursor, offset, start + offset, PlaceSide.OUTSIDE))
+            offset = 30_000L
+            original.accept(placePlan.id, placeFix(cursor, offset, start + offset, PlaceSide.OUTSIDE))
+            val origin = store.get(placePlan.id)!!.cursor.placeOrigin
+            assertNotNull(origin)
+            for (i in 1..256) {
+                val t = offset + i
+                store.addEvidence(placePlan.id, ContextEvidence(EvidenceKind.ACTIVITY, "raw", cursor.generation,
+                    cursor.bootId,t,t,start+t,placeHash,"arrival",activity=ContextActivity.STILL,confidence=100))
+            }
+            assertEquals(256, store.evidence(placePlan.id).size)
+            assertTrue(store.evidence(placePlan.id).none { it.kind == EvidenceKind.PLACE })
+            store.close()
+            store = SqliteConditionalStore(context, name)
+            assertEquals(origin, store.get(placePlan.id)!!.cursor.placeOrigin)
+            val reopened = coordinator()
+            for (t in listOf(60_000L,65_000L,75_000L)) {
+                offset = t
+                store.addEvidence(placePlan.id,placeFix(cursor,t,start+t,PlaceSide.INSIDE))
+            }
+            reopened.tick()
+            assertFalse(store.get(placePlan.id)!!.consumed)
+            reopened.accept(placePlan.id, placeFix(cursor,offset,start+offset,PlaceSide.INSIDE))
+            assertFalse(store.get(placePlan.id)!!.consumed)
+            offset += 5_000L
+            reopened.accept(placePlan.id, placeFix(cursor,offset,start+offset,PlaceSide.INSIDE))
+            assertTrue(store.get(placePlan.id)!!.consumed)
+            reopened.recoverGeneration()
+            assertEquals(1,store.pendingReports().count { it.kind == "trigger" })
+        } finally { store.close(); context.deleteDatabase(name) }
+    }
+
+    @Test fun upgradeRebaselineKeepsRetainedInsideFixesFromReplaying() {
+        val context = RuntimeEnvironment.getApplication()
+        val name = "conditional_place_upgrade.db"
+        context.deleteDatabase(name)
+        val store = SqliteConditionalStore(context, name)
+        try {
+            val start = System.currentTimeMillis()
+            var offset = 75_000L
+            val coordinator = ConditionalCoordinator(context, store, now = { start+offset }, elapsed = { offset })
+            val boot = android.provider.Settings.Global.getInt(context.contentResolver,android.provider.Settings.Global.BOOT_COUNT,0)
+            val legacy = ContextCursor(activationEpochMs = start,activationElapsedMs = 0,generation = 1,bootId = boot.toString(),
+                state = ContextState.ELIGIBLE,placePolicyVersion = 0)
+            store.apply(placePlan,placeDefinition,"dry_run",legacy,Instant.ofEpochMilli(start).toString())
+            val inside = listOf(60_000L,65_000L,75_000L)
+            for (t in listOf(0L,30_000L)+inside) {
+                store.addEvidence(placePlan.id,placeFix(legacy,t,start+t,if(t<60_000L) PlaceSide.OUTSIDE else PlaceSide.INSIDE))
+            }
+            coordinator.tick()
+            assertTrue(store.evidence(placePlan.id).isEmpty())
+            val current = store.get(placePlan.id)!!.cursor
+            assertEquals(PLACE_OBSERVATION_POLICY_VERSION,current.placePolicyVersion)
+            assertTrue(current.generation > legacy.generation)
+            for (t in listOf(80_000L,85_000L,95_000L)) {
+                offset = t
+                coordinator.accept(placePlan.id,placeFix(current,t,start+t,PlaceSide.INSIDE))
+            }
+            assertFalse(store.get(placePlan.id)!!.consumed)
+            assertNull(store.dispatch(placePlan.id))
+        } finally { store.close(); context.deleteDatabase(name) }
+    }
+
+    @Test fun diagnosticSnapshotIsSequencedOnceAndAcknowledgedHistoryIsBounded() {
+        val context = RuntimeEnvironment.getApplication()
+        val name = "conditional_diagnostic_test.db"
+        context.deleteDatabase(name)
+        val store = SqliteConditionalStore(context, name)
+        try {
+            val timestamp = "2026-11-29T00:00:00Z"
+            val cursor = ContextCursor(activationEpochMs=1,activationElapsedMs=1,generation=1,bootId="boot")
+            assertTrue(store.apply(placePlan,placeDefinition,"dry_run",cursor,timestamp))
+            fun payload(n: Int) = JSONObject().put("revision",1).put("sample",n)
+            assertTrue(store.enqueueDiagnostic(placePlan.id,payload(1),timestamp))
+            assertFalse(store.enqueueDiagnostic(placePlan.id,payload(2),timestamp))
+            assertFalse(store.enqueueDiagnostic(placePlan.id,payload(3).put("revision",2),timestamp))
+            assertEquals(1, store.pendingReports().last().payload.getInt("sample"))
+            store.acknowledge(placePlan.id,2)
+            assertTrue(store.enqueueDiagnostic(placePlan.id,payload(2),timestamp))
+            assertEquals(3L,store.pendingReports().single().sequence)
+            store.acknowledge(placePlan.id,3)
+            val retained = store.readableDatabase.rawQuery("SELECT device_sequence FROM report WHERE plan_id=? AND kind='diagnostic'",
+                arrayOf(placePlan.id)).use { rows ->
+                buildList { while(rows.moveToNext()) add(rows.getLong(0)) }
+            }
+            assertEquals(listOf(3L),retained)
+        } finally { store.close(); context.deleteDatabase(name) }
+    }
+
     @Test fun v1AndV2UpgradeKeepPlansReceiptsReportsAndEvidence(){
         val context=RuntimeEnvironment.getApplication()
         for(version in 1..2){

@@ -118,7 +118,7 @@ class AlarmActivity : Activity() {
         moveOne=actionButton("",Color.rgb(6,95,70));moveTwo=actionButton("",Color.rgb(6,95,70));chooseTime=actionButton("Choose date/time…",Color.rgb(30,41,59))
         configureMove(moveOne,1);configureMove(moveTwo,2);chooseTime.setOnClickListener{showAgendaPicker()}
         content.addView(moveOne);content.addView(moveTwo);content.addView(chooseTime)
-        content.addView(text("Reschedule requires the server and only completes after this phone exact-arms the new revision.",12,Color.rgb(148,163,184),false).apply{setPadding(dp(4),dp(4),dp(4),dp(22))})
+        content.addView(text("Snooze works offline on this phone. Move to needs sync and confirms when the new time is armed.",12,Color.rgb(148,163,184),false).apply{setPadding(dp(4),dp(4),dp(4),dp(22))})
         return ScrollView(this).apply{isFillViewport=true;addView(content)}
     }
 
@@ -211,7 +211,7 @@ class AlarmActivity : Activity() {
                     is SafeRescheduleResult.Armed->{dialog?.dismiss();AlarmService.finishRescheduled(this,alarmId,revision,outcome.desired.revision);Toast.makeText(this,"Rescheduled and armed",Toast.LENGTH_SHORT).show()}
                     is SafeRescheduleResult.Deferred->{dialog?.dismiss();AlarmService.finishRescheduled(this,alarmId,revision,outcome.desired.revision);Toast.makeText(this,"Rescheduled · exact alarm will arm inside 30 days",Toast.LENGTH_LONG).show()}
                     is SafeRescheduleResult.CalendarOnly->{setRescheduleEnabled(true);scheduleSummary.text="The saved item has no alarm. Current alarm controls remain available."}
-                    is SafeRescheduleResult.Failed->{setRescheduleEnabled(true);scheduleSummary.text=if(outcome.serverCommitted)"Server updated, but this phone did not arm it yet. Retry; alarm output remains active." else "Reschedule failed: ${outcome.code}. Alarm output remains active."}
+                    is SafeRescheduleResult.Failed->{setRescheduleEnabled(true);scheduleSummary.text=if(outcome.serverCommitted)"The server accepted the change. This phone has yet to confirm the new time. Check the schedule before making another change." else "New time unconfirmed. Check the schedule when sync returns. Snooze is available while this alarm is ringing."}
                 }
             }
         }

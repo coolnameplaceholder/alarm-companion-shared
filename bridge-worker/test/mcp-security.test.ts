@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {Client} from "@modelcontextprotocol/sdk/client/index.js";
 import {InMemoryTransport} from "@modelcontextprotocol/sdk/inMemory.js";
 import {createServer} from "../src/mcp.ts";
+import {createConditional,ingestConditionalReports} from "../src/conditional.ts";
 import {mutateAlarm} from "../src/ledger.ts";
 import {READ_SCOPE,WRITE_SCOPE} from "../src/constants.ts";
 import {sqliteEnv} from "./sqlite-d1.ts";
@@ -18,6 +19,30 @@ async function deniedOrInvalid(call:()=>Promise<unknown>){
  try{const value=await call() as {isError?:boolean};assert.equal(value.isError,true);}
  catch(error){assert.ok(error instanceof Error);}
 }
+
+test("MCP plan diagnostics use the existing alarm read scope",async()=>{
+ const env=sqliteEnv(),deviceId=crypto.randomUUID(),at=Date.now(),observed_at=new Date(at).toISOString();
+ env.sqlite.prepare("INSERT INTO devices(key_id,secret_b64,created_at) VALUES(?,?,?)").run(deviceId,"",Math.floor(at/1000));
+ const plan=await createConditional(env,crypto.randomUUID(),{schema:"conditional_plan.v1",label:"Synthetic context",timezone:"UTC",
+  stages:[{stage_id:"walk",condition:{kind:"sustained_activity",activity:"WALKING"},windows:{kind:"always"}}]},deviceId);
+ const base={plan_id:plan.plan_id,grant_id:plan.grant_id,definition_hash:plan.definition_hash,observed_at,revision:1};
+ const trace={schema:1,revision:1,dropped:0,started_at:at,updated_at:at,summary:{provider_state:"pending"},records:[]};
+ await ingestConditionalReports(env,deviceId,{version:"1",events:[
+  {...base,device_sequence:1,kind:"applied",payload:{canceled:false,mode:"dry_run"}},
+  {...base,device_sequence:2,kind:"diagnostic",payload:trace},
+ ]});
+ const reader=await connected([READ_SCOPE],env),writer=await connected([WRITE_SCOPE],env);
+ try{
+  const args={name:"get_conditional_reminder",arguments:{plan_id:plan.plan_id}};
+  const denied=await writer.client.callTool(args);
+  assert.equal(denied.structuredContent?.error,"insufficient_scope");
+  const read=await reader.client.callTool(args);
+  assert.notEqual(read.isError,true);
+  const result=read.structuredContent?.location_diagnostics as {current_revision:boolean;summary:unknown};
+  assert.equal(result.current_revision,true);
+  assert.deepEqual(result.summary,trace.summary);
+ }finally{await reader.close();await writer.close();env.sqlite.close();}
+});
 
 test("MCP read scope cannot mutate details or context; write scope can and rejects medium urgency",async()=>{
  const env=sqliteEnv(),fire=new Date(Date.now()+86_400_000).toISOString();

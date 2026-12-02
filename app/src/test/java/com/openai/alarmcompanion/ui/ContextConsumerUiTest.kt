@@ -169,7 +169,7 @@ class ContextConsumerUiTest {
             place.setSelection(approvedIndex); shadowOf(android.os.Looper.getMainLooper()).idle()
             val window = visible(root(activity)).filterIsInstance<Spinner>().first { it.getItemAtPosition(0) == "Any time" }
             window.setSelection(1); shadowOf(android.os.Looper.getMainLooper()).idle()
-            assertTrue(runCatching { plan(activity) }.exceptionOrNull()?.cause?.message?.contains("Choose Record only") == true)
+            assertEquals("live", plan(activity).getString("mode"))
             window.setSelection(0); shadowOf(android.os.Looper.getMainLooper()).idle()
             assertEquals("live", plan(activity).getString("mode"))
             controller.pause().stop().destroy()

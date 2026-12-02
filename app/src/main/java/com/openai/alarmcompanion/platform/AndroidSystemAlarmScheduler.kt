@@ -13,12 +13,16 @@ class AndroidSystemAlarmScheduler(private val context: Context) : SystemAlarmSch
         if (android.os.Build.VERSION.SDK_INT >= 31 && !alarmManager.canScheduleExactAlarms()) {
             SchedulerResult(false, "exact_alarm_unavailable", "AlarmManager.canScheduleExactAlarms() returned false")
         } else {
-            val operation = AlarmIntentFactory.firePendingIntent(context, record.alarmId, record.revision)
+            val daily = com.openai.alarmcompanion.ServiceLocator.store(context).dailyAlarm(record.alarmId,record.revision)
+            if (daily?.earlyFireAtEpochMs == null || daily.firstFiredAtEpochMs != null || daily.suppressed)
+                DailyArrivalWake.cancel(context,record.alarmId)
+            val operation = AlarmIntentFactory.firePendingIntent(context, record.alarmId, record.revision, record.fireAtEpochMs)
             val showIntent = AlarmIntentFactory.showPendingIntent(context, record.alarmId, record.revision)
             alarmManager.setAlarmClock(
                 AlarmManager.AlarmClockInfo(record.fireAtEpochMs, showIntent),
                 operation
             )
+            if (daily != null) DailyArrivalWake.schedule(context,daily,System.currentTimeMillis())
             SchedulerResult(true)
         }
     } catch (e: SecurityException) {
@@ -28,6 +32,7 @@ class AndroidSystemAlarmScheduler(private val context: Context) : SystemAlarmSch
     }
 
     override fun cancel(alarmId: String): SchedulerResult = try {
+        DailyArrivalWake.cancel(context,alarmId)
         AlarmIntentFactory.existingFirePendingIntent(context, alarmId)?.let { alarmManager.cancel(it) }
         SchedulerResult(true)
     } catch (e: RuntimeException) {

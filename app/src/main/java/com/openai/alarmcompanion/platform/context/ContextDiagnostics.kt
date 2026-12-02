@@ -3,6 +3,7 @@ package com.openai.alarmcompanion.platform.context
 import android.content.Context
 import android.os.SystemClock
 import com.openai.alarmcompanion.core.context.*
+import com.openai.alarmcompanion.data.SqliteConditionalStore.StoredPlan
 import com.openai.alarmcompanion.reconcile.ConditionalRuntime
 import org.json.JSONArray
 import org.json.JSONObject
@@ -50,6 +51,9 @@ object ContextDiagnostics {
         if(!admitted)o.put("last_rejection",reason?.takeIf{it in rejectionCodes}?:"invalid_sample")
     }
     fun progress(c:Context,id:String,progress:WalkingProgress?)=change(c,id){o->o.put("progress_seconds",progress?.seconds?:0).put("progress_steps",progress?.steps?:0).put("decision",progress?.reason?:"ready")}
+    fun placeProgress(c:Context,id:String,progress:ContextPlaceProgress?)=change(c,id){o->
+        o.put("progress_seconds",progress?.seconds?:0).put("decision",progress?.reason?:"waiting_for_origin")
+    }
     fun clearObservation(c:Context,id:String)=change(c,id){o->listOf("last_elapsed","last_activity","confidence","last_observed_at","progress_seconds","progress_steps","last_transition","decision","recent_motion").forEach{o.remove(it)}}
     fun snapshot(c:Context,id:String,includeTest:Boolean=true,includeMotion:Boolean=false):JSONObject {
         val stored=ConditionalRuntime.store(c).get(id)?:return JSONObject()
@@ -58,6 +62,8 @@ object ContextDiagnostics {
         val state=stored.cursor.state
         val kind=runCatching{JSONObject(stored.definitionJson).getJSONArray("stages").getJSONObject(stored.cursor.stageOrdinal).getJSONObject("condition").getString("kind")}.getOrNull()
         val needsPlace=kind!=null&&kind !in setOf("sustained_activity","walking_start")
+        val plainCrossing=kind=="place_enter"||kind=="place_exit"
+        val location=if(needsPlace)LocationTrace.snapshot(c,id)?.optJSONObject("summary")else null
         val reason=when{
             stored.consumed->"completed";stored.canceled->"canceled";ContextSensorRegistry.isPaused(c,id)->"paused"
             stored.mode=="live"&&!ContextOutputRelease.modeAllowed(stored.mode,stored.definitionJson)->"release_disabled"
@@ -67,11 +73,13 @@ object ContextDiagnostics {
             stored.cursor.gapReason in setOf("activity_permission_missing","background_precise_location_missing")->"permission_missing"
             p.getString("transition_status","off")=="failed"||p.getString("raw_status","off")=="failed"||(needsPlace&&p.getString("geofence_status","off")=="failed")->"registration_failed"
             state==ContextState.WAIT_WINDOW->"waiting_window";state==ContextState.EXHAUSTED->"exhausted"
+            needsPlace&&location?.optString("provider_state") in setOf("unavailable","degraded")->"provider_unavailable"
+            needsPlace&&(location==null||ContextClock.wall()-location.optLong("last_location_at",0) !in 0..120_000L)->"location_stale"
             p.getString("transition_status","off")=="requested"||p.getString("raw_status","off")=="requested"||(needsPlace&&p.getString("geofence_status","off")=="requested")->"registration_pending"
-            p.getString("budget_reason","")=="gap"&&p.getLong("verify_until",0)<=SystemClock.elapsedRealtime()&&
+            !plainCrossing&&p.getString("budget_reason","")=="gap"&&p.getLong("verify_until",0)<=SystemClock.elapsedRealtime()&&
                 !(kind=="walking_start"&&ContextStepSensor.snapshot(c)?.let{JSONObject(it).optString("registration")=="registered"&&JSONObject(it).optString("service")=="running"}==true)->"gap"
             !needsPlace&&kind!="walking_start"&&o.has("last_elapsed")&&SystemClock.elapsedRealtime()-o.getLong("last_elapsed") !in 0..WalkingEpisode.MAX_DELIVERY_AGE_MS->"no_recent_data"
-            else->o.optString("decision","no_recent_data")
+            else->o.optString("decision",if(needsPlace)"waiting_for_origin"else "no_recent_data").let{if(needsPlace&&it=="ready")"waiting_for_origin"else it}
         }
         fun nullable(key:String)=if(o.has(key))o.get(key)else JSONObject.NULL
         fun deadline(key:String):Any {val value=p.getLong(key,0);return if(value>SystemClock.elapsedRealtime())Instant.ofEpochMilli(ContextClock.wall()+value-SystemClock.elapsedRealtime()).toString()else JSONObject.NULL}
@@ -92,12 +100,23 @@ object ContextDiagnostics {
     }
     fun reports(c:Context):Pair<List<String>,Int>{
         val plans=ConditionalRuntime.store(c).all().filter{!it.canceled&&!it.consumed && it.planId.matches(Regex("[a-fA-F0-9-]{36}"))}
+        val now=ContextClock.wall()
+        val currentCycles=plans.mapNotNull { plan ->
+            val cycle=runCatching{JSONObject(plan.definitionJson).optJSONObject("daily_cycle")}.getOrNull()
+            plan.planId.takeIf { cycle!=null && now>=cycle.optLong("window_start_epoch_ms",Long.MAX_VALUE) &&
+                now<cycle.optLong("cutoff_epoch_ms",Long.MIN_VALUE) }
+        }.toSet()
+        val currentFirst=compareBy<StoredPlan>(
+            {it.cursor.state!=ContextState.ELIGIBLE || (it.cursor.activeOccurrenceEndsAtMs ?: Long.MAX_VALUE)<=now},
+            {it.planId !in currentCycles}, {it.cursor.state==ContextState.EXHAUSTED}
+        )
         // Upload one normal motion ring and one explicit-test summary; never twenty rings.
         // This stays below the existing 32 KiB health-body budget alongside ordinary diagnostics.
         val newest=plans.filter{ConditionTestDiagnostics.read(c,it.planId)!=null}.maxByOrNull{ConditionTestDiagnostics.read(c,it.planId)!!.getString("started_at")}?.planId
         val motion=plans.filter{it.cursor.state!=ContextState.EXHAUSTED&&row(c,it.planId).optJSONArray("recent_motion")?.length()?.let{n->n>0}==true}
-            .sortedWith(compareBy({it.mode!="live"},{it.planId})).firstOrNull()?.planId
-        return plans.sortedWith(compareBy({it.planId!=newest},{it.planId!=motion},{it.planId})).take(20)
+            .sortedWith(currentFirst.thenBy{it.mode!="live"}.thenBy{it.planId}).firstOrNull()?.planId
+        return plans.sortedWith(compareBy<StoredPlan>{it.planId!=newest}.then(currentFirst)
+            .thenBy{it.planId!=motion}.thenBy{it.planId}).take(20)
             .map{snapshot(c,it.planId,it.planId==newest,it.planId==motion).toString()} to plans.size
     }
     fun view(c:Context,id:String):ContextDiagnosticView {
@@ -105,7 +124,12 @@ object ContextDiagnostics {
         val reason=s.getString("decision");val p=c.getSharedPreferences(ContextSensorRegistry.PREFS,Context.MODE_PRIVATE)
         val age=runCatching{(SystemClock.elapsedRealtime()-row(c,id).getLong("last_elapsed")).takeIf{it>=0}?.div(1000)}.getOrNull()
         val activity=s.optString("last_activity").takeUnless{it.isEmpty()||it=="null"}?.lowercase()?.replace('_',' ')?.replaceFirstChar{it.uppercase()}
-        val observation=if(activity==null||age==null)"No motion observations yet" else "$activity · ${s.optInt("confidence")}% · ${if(age<120)"$age sec" else "${age/60} min"} ago"
+        val location=LocationTrace.snapshot(c,id)?.optJSONObject("summary")
+        val locationAge=location?.optLong("last_location_at")?.takeIf{it>0}?.let{(ContextClock.wall()-it).coerceAtLeast(0)/1000}
+        val observation=if(locationAge!=null){
+            val side=when(location.optString("side")){"INSIDE"->"Inside";"OUTSIDE"->"Outside";else->"Uncertain"}
+            "$side · ${location.optLong("distance_m")} m from place · ±${location.optLong("accuracy_m")} m · ${if(locationAge<120)"$locationAge sec"else "${locationAge/60} min"} ago"
+        }else if(activity==null||age==null)"No observations yet" else "$activity · ${s.optInt("confidence")}% · ${if(age<120)"$age sec" else "${age/60} min"} ago"
         val seconds=s.getInt("progress_seconds")
         val kind=runCatching{val r=ConditionalRuntime.store(c).get(id)!!;JSONObject(r.definitionJson).getJSONArray("stages").getJSONObject(r.cursor.stageOrdinal).getJSONObject("condition").getString("kind")}.getOrDefault("sustained_activity")
         val stored = ConditionalRuntime.store(c).get(id)!!
@@ -129,6 +153,12 @@ object ContextDiagnostics {
             "permission_missing"->"The required activity or precise background-location permission is missing. Open Places to check access."
             "registration_failed"->"${if(kind in setOf("sustained_activity","walking_start"))"Motion"else "Condition"} sensing registration failed. Tap Retry sensing."
             "registration_pending"->"Waiting for Android to confirm motion sensing registration."
+            "provider_unavailable"->"Location observation is degraded. Android may have denied or stopped background location checks. Open the app or Retry sensing; a registered fence alone does not prove arrival detection works."
+            "location_stale"->"No recent valid location fix. Registration and motion activity do not prove where the phone is. Waiting for fresh precise location observations."
+            "waiting_for_origin"->"Waiting for a confirmed starting position. An existing inside position does not count as a new arrival."
+            "waiting_for_destination"->"Starting position confirmed. Watching for a fresh crossing into the destination area."
+            "confirming_destination"->"Confirming the crossing with multiple fresh location fixes: $seconds seconds so far."
+            "qualified"->"The condition has qualified. Alarm scheduling and delivery are verified separately."
             "waiting_window"->"This reminder is waiting for its next time window."
             "exhausted"->"All the allowed time windows ended without a qualifying observation."
             "negative_evidence"->if(kind=="walking_start")"Recent motion indicates running or vehicle travel. Waiting for fresh steps after that observation, or Android recognizing walking." else if(age==null||age>90)"No recent motion data has reached Alarm Companion. The last classification is too old to describe your current movement." else "Recent motion observations do not show sustained walking."
@@ -165,9 +195,9 @@ object ContextDiagnostics {
             }
         }.orEmpty()
         val outcome=when(test?.optString("state")){"succeeded"->"Condition detected · ${test.optString("detected_at")}";"expired"->"${if(reason=="completed")"Earlier condition test" else "Condition test"} ended without a qualifying observation. $details";"canceled"->"Condition test canceled. $details";else->null}
-        val ready=reason !in setOf("release_disabled","alarm_access_missing","sensing_off","permission_missing","registration_failed","registration_pending","gap","paused","canceled","exhausted","completed","no_recent_data")
+        val ready=reason !in setOf("release_disabled","alarm_access_missing","sensing_off","permission_missing","registration_failed","registration_pending","gap","paused","canceled","exhausted","completed","no_recent_data","provider_unavailable","location_stale","waiting_for_origin","waiting_for_destination","confirming_destination")
         val completedStatus = when(dispatch?.status) { "ARMED" -> "Alarm scheduled"; "MISSED" -> "Alarm delivery missed"; "PENDING" -> "Delivery pending"; "CANCELED" -> "Canceled"; else -> "Detected" }
-        return ContextDiagnosticView(if(ContextConditionTest.isWaiting(c,id))"Testing" else if(reason=="completed")completedStatus else if(reason=="no_recent_data"&&kind=="walking_start")"Waiting for steps or walking" else if(reason=="no_recent_data")"Waiting for motion data" else if(ready)"Ready ✓" else "Not ready",ready,observation,explanation,
-            if(kind=="walking_start")"Recent steps: ${s.optInt("progress_steps")} of 3"else if(seconds>0)"Walking evidence: $seconds seconds" else "",test?.optString("state")=="waiting",outcome)
+        return ContextDiagnosticView(if(ContextConditionTest.isWaiting(c,id))"Testing" else if(reason=="completed")completedStatus else if(reason=="location_stale")"Waiting for location" else if(reason=="provider_unavailable")"Location needs attention" else if(reason in setOf("waiting_for_origin","waiting_for_destination","confirming_destination"))"Observing crossing" else if(reason=="no_recent_data"&&kind=="walking_start")"Waiting for steps or walking" else if(reason=="no_recent_data")"Waiting for motion data" else if(ready)"Ready ✓" else "Not ready",ready,observation,explanation,
+            if(kind=="walking_start")"Recent steps: ${s.optInt("progress_steps")} of 3"else if(seconds>0)"${if(kind in setOf("place_enter","place_exit"))"Crossing"else "Walking"} evidence: $seconds seconds" else "",test?.optString("state")=="waiting",outcome)
     }
 }

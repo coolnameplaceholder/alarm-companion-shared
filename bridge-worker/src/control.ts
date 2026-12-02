@@ -4,6 +4,7 @@ import {desiredAlarm} from "./reschedule.ts";
 import {createSeries,ensureSeriesOccurrence,expandSeriesWindow,materializeSeries,overrideOccurrence,skipOccurrence,terminateSeriesFrom,updateSeries} from "./series.ts";
 import type {SeriesSpec} from "./recurrence.ts";
 import {normalizePriority,validPriorityInput} from "./priority.ts";
+import {rejectManagedDailyAlarm} from "./daily-ownership.ts";
 
 export type MutationScope="this_occurrence"|"this_and_following";
 const policies=new Set<AlertPolicy>(["none","vibrate","gentle","urgent","legacy_silent"]);
@@ -14,6 +15,7 @@ function nowIso(now:number){return new Date(now).toISOString();}
 export async function renameItem(env:Env,requestId:string,alarmId:string,label:string,expectedRevision:number,now=Date.now()){
   label=label.trim();
   if(!uuid.test(requestId)||!uuid.test(alarmId)||!label||label.length>200||!Number.isSafeInteger(expectedRevision)||expectedRevision<1)throw new Error("invalid_title_mutation");
+  await rejectManagedDailyAlarm(env,alarmId);
   const payload=JSON.stringify({alarm_id:alarmId,label,expected_revision:expectedRevision});
   const prior=await env.ALARM_DB.prepare("SELECT entity_id,payload_json FROM control_commands WHERE request_id=?").bind(requestId).first<{entity_id:string;payload_json:string}>();
   if(prior){if(prior.entity_id!==alarmId||prior.payload_json!==payload)throw new Error("request_id_reused");return {duplicate:true,desired:await desiredAlarm(env,alarmId)};}
@@ -39,6 +41,7 @@ export async function renameItem(env:Env,requestId:string,alarmId:string,label:s
 
 export async function setAlertPolicy(env:Env,requestId:string,alarmId:string,policy:AlertPolicy,scope:MutationScope="this_occurrence",now=Date.now()){
   if(!uuid.test(requestId)||!uuid.test(alarmId)||!policies.has(policy))throw new Error("invalid_policy_mutation");
+  await rejectManagedDailyAlarm(env,alarmId);
   const row=await env.ALARM_DB.prepare("SELECT * FROM alarms WHERE alarm_id=?").bind(alarmId).first<Record<string,unknown>>();if(!row)throw new Error("alarm_not_found");
   if(scope==="this_and_following"&&row.series_id&&row.occurrence_local_date){
     const rule=await env.ALARM_DB.prepare("SELECT spec_json FROM series_rules WHERE series_id=? AND effective_from_date<=? ORDER BY effective_from_date DESC LIMIT 1").bind(row.series_id,row.occurrence_local_date).first<{spec_json:string}>();
@@ -77,6 +80,7 @@ export async function setAlertPolicy(env:Env,requestId:string,alarmId:string,pol
 /** Importance is canonical metadata only; it never selects an alarm output path. */
 export async function setPriority(env:Env,requestId:string,alarmId:string,priorityLevel:number,scope:MutationScope="this_occurrence",now=Date.now()){
   if(!uuid.test(requestId)||!uuid.test(alarmId)||!validPriorityInput(priorityLevel))throw new Error("invalid_priority_mutation");
+  await rejectManagedDailyAlarm(env,alarmId);
   priorityLevel=normalizePriority(priorityLevel);
   const row=await env.ALARM_DB.prepare("SELECT * FROM alarms WHERE alarm_id=?").bind(alarmId).first<Record<string,unknown>>();if(!row)throw new Error("alarm_not_found");
   if(scope==="this_and_following"&&row.series_id&&row.occurrence_local_date){
@@ -102,6 +106,7 @@ export async function setPriority(env:Env,requestId:string,alarmId:string,priori
 
 export async function cancelFromControl(env:Env,requestId:string,alarmId:string,scope:MutationScope="this_occurrence",now=Date.now()){
   if(!uuid.test(requestId)||!uuid.test(alarmId))throw new Error("invalid_cancel_mutation");
+  await rejectManagedDailyAlarm(env,alarmId);
   const row=await env.ALARM_DB.prepare("SELECT * FROM alarms WHERE alarm_id=?").bind(alarmId).first<Record<string,unknown>>();if(!row)throw new Error("alarm_not_found");
   if(row.series_id&&row.occurrence_local_date){
     if(scope==="this_and_following"){
@@ -124,6 +129,7 @@ export async function cancelFromControl(env:Env,requestId:string,alarmId:string,
 export async function linkCalendarAlert(env:Env,input:{request_id:string;alarm_id?:string;calendar_event_id:string;calendar_instance_start_ms:number;calendar_lead_minutes:number;calendar_link_mode:"follow_event"|"fixed";scope?:MutationScope},now=Date.now()){
   if(!uuid.test(input.request_id)||!input.calendar_event_id||!Number.isSafeInteger(input.calendar_instance_start_ms)||!Number.isSafeInteger(input.calendar_lead_minutes))throw new Error("invalid_calendar_link");
   const alarmId=input.alarm_id;if(!alarmId||!uuid.test(alarmId))throw new Error("alarm_id_required");
+  await rejectManagedDailyAlarm(env,alarmId);
   const row=await env.ALARM_DB.prepare("SELECT revision,series_id,occurrence_local_date FROM alarms WHERE alarm_id=?").bind(alarmId).first<{revision:number;series_id:string|null;occurrence_local_date:string|null}>();if(!row)throw new Error("alarm_not_found");
   const payload=JSON.stringify({alarm_id:alarmId,calendar_event_id:input.calendar_event_id,calendar_instance_start_ms:input.calendar_instance_start_ms,calendar_lead_minutes:input.calendar_lead_minutes,calendar_link_mode:input.calendar_link_mode,scope:input.scope??"this_occurrence"});
   const prior=await env.ALARM_DB.prepare("SELECT payload_json FROM control_commands WHERE request_id=?").bind(input.request_id).first<{payload_json:string}>();
@@ -172,6 +178,7 @@ export async function createCalendarSeriesAlert(env:Env,input:{request_id:string
 }
 
 export async function splitSeriesForReschedule(env:Env,input:{request_id:string;alarm_id:string;target_local_date:string;target_time_local:string;timezone:string},now=Date.now()){
+  await rejectManagedDailyAlarm(env,input.alarm_id);
   if(!uuid.test(input.request_id)||!uuid.test(input.alarm_id))throw new Error("invalid_identity");
   const prior=await env.ALARM_DB.prepare("SELECT payload_json FROM control_commands WHERE request_id=?").bind(input.request_id).first<{payload_json:string}>();
   if(prior){const saved=JSON.parse(prior.payload_json) as {new_series_id:string;target_local_date:string};const row=await env.ALARM_DB.prepare("SELECT alarm_id FROM alarms WHERE series_id=? AND occurrence_local_date=?").bind(saved.new_series_id,saved.target_local_date).first<{alarm_id:string}>();if(!row)throw new Error("split_occurrence_missing");return {duplicate:true,desired:await desiredAlarm(env,row.alarm_id)};}

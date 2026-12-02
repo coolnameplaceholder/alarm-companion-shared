@@ -10,13 +10,15 @@ import com.openai.alarmcompanion.ui.AlarmActivity
 object AlarmIntentFactory {
     const val EXTRA_ALARM_ID = "alarm_id"
     const val EXTRA_REVISION = "revision"
+    const val EXTRA_EXPECTED_FIRE_AT = "expected_fire_at"
 
-    fun firePendingIntent(context: Context, alarmId: String, revision: Long): PendingIntent {
+    fun firePendingIntent(context: Context, alarmId: String, revision: Long, expectedFireAt: Long? = null): PendingIntent {
         val intent = Intent(context, AlarmReceiver::class.java).apply {
             action = AlarmReceiver.ACTION_FIRE
             data = Uri.parse(AlarmOperationIdentity.fireDataUri(alarmId))
             putExtra(EXTRA_ALARM_ID, alarmId)
             putExtra(EXTRA_REVISION, revision)
+            expectedFireAt?.let { putExtra(EXTRA_EXPECTED_FIRE_AT, it) }
         }
         return PendingIntent.getBroadcast(
             context,

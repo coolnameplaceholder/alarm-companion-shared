@@ -3,6 +3,7 @@ import type {MutationScope} from "./control.ts";
 import type {SeriesSpec} from "./recurrence.ts";
 import {desiredAlarm} from "./reschedule.ts";
 import {materializeSeries} from "./series.ts";
+import {rejectManagedDailyAlarm} from "./daily-ownership.ts";
 
 export interface DetailsPatch {
   notes?: string | null;
@@ -15,6 +16,7 @@ const fields=["notes","note_title","notes_preview"] as const;
 /** CAS details mutation; preserves the schedule, delivery and note bytes of omitted fields. */
 export async function patchItemDetails(env:Env,requestId:string,alarmId:string,patch:DetailsPatch,expectedRevision:number,scope:MutationScope="this_occurrence",now=Date.now()) {
   if(!UUID.test(requestId)||!UUID.test(alarmId)||!Number.isSafeInteger(expectedRevision)||expectedRevision<1||!(["this_occurrence","this_and_following"] as string[]).includes(scope))throw new Error("invalid_details_mutation");
+  await rejectManagedDailyAlarm(env,alarmId);
   if(!patch||typeof patch!=="object"||Array.isArray(patch)||Object.keys(patch).some(key=>!fields.includes(key as typeof fields[number]))||!Object.keys(patch).length)throw new Error("invalid_details_patch");
   if("notes" in patch&&patch.notes===undefined)throw new Error("invalid_notes");
   if("note_title" in patch&&patch.note_title===undefined)throw new Error("invalid_note_title");

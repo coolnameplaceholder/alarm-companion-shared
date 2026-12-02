@@ -70,6 +70,7 @@ class AlarmDatabase private constructor(context: Context) :
         createRecoveryTables(db)
         createSnoozeTables(db)
         createScheduledActionTables(db)
+        createDailyCycleTable(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -104,7 +105,17 @@ class AlarmDatabase private constructor(context: Context) :
             db.execSQL("ALTER TABLE alarms ADD COLUMN note_title TEXT")
             db.execSQL("ALTER TABLE alarms ADD COLUMN notes_preview TEXT NOT NULL DEFAULT 'body'")
         }
+        if (oldVersion < 14) createDailyCycleTable(db)
         if (newVersion > DATABASE_VERSION) error("Unsupported future schema version: $newVersion")
+    }
+
+    private fun createDailyCycleTable(db: SQLiteDatabase) {
+        db.execSQL("""CREATE TABLE daily_cycle_alarms (
+            alarm_id TEXT NOT NULL, revision INTEGER NOT NULL,
+            routine_id TEXT NOT NULL, cycle_date TEXT NOT NULL, cutoff_at INTEGER NOT NULL,
+            qualified_at INTEGER, early_fire_at INTEGER, first_fired_at INTEGER,
+            suppressed INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(alarm_id, revision)
+        )""")
     }
 
     private fun createReconciliationTables(db: SQLiteDatabase) {
@@ -213,7 +224,7 @@ class AlarmDatabase private constructor(context: Context) :
 
     companion object {
         private const val DATABASE_NAME = "alarm_companion.db"
-        private const val DATABASE_VERSION = 13
+        private const val DATABASE_VERSION = 14
 
         @Volatile private var instance: AlarmDatabase? = null
 

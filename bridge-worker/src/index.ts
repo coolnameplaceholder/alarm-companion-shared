@@ -6,7 +6,9 @@ import { protectedMcpHandler } from "./mcp.ts";
 import { isAllowedOAuthClientId, readBoundedForm } from "./security.ts";
 import type { Env } from "./types.ts";
 import { deviceRoute } from "./device.ts";
+import { capacityTick } from "./capacity.ts";
 import { materializeAll } from "./series.ts";
+import { materializeDailyRoutines } from "./daily-routines.ts";
 import { processSheetOutbox, repairSheetMirror } from "./sheets.ts";
 import { publicPageResponse } from "./public.ts";
 
@@ -94,8 +96,18 @@ export function createStagingWorker(options: WorkerOptions = {}) {
       if (!instanceIdentityMatches(env)) return;
       const minute=Math.floor(controller.scheduledTime/60_000);
       ctx.waitUntil(processSheetOutbox(env).catch(()=>undefined));
+      // Expiry only reclaims space. The unique nonce insert on every signed request
+      // stays authoritative if a cleanup is delayed or a cron is delivered twice.
+      if (minute % 5 === 0) {
+        const expiry = Math.floor(Math.min(controller.scheduledTime, Date.now()) / 1000);
+        ctx.waitUntil(env.ALARM_DB.prepare("DELETE FROM device_nonces WHERE expires_at<?").bind(expiry).run());
+      }
+      if (env.CAPACITY_MONITOR_ENABLED === "true" && minute % 5 === 0) ctx.waitUntil(capacityTick(env,controller.scheduledTime));
       if(minute%60===0)ctx.waitUntil(repairSheetMirror(env).then(()=>processSheetOutbox(env)).catch(()=>undefined));
-      if(minute%360===0)ctx.waitUntil(materializeAll(env));
+      if(minute%360===0){
+        ctx.waitUntil(materializeAll(env));
+        ctx.waitUntil(materializeDailyRoutines(env));
+      }
     },
   } satisfies ExportedHandler<Env>;
 }

@@ -518,7 +518,10 @@ class HttpUrlConnectionBridgeTransport(
         try {
             connection.requestMethod = signed.method
             val desired = pathAndQuery.substringBefore('?') == "/v1/device/desired"
-            if (desired && capacityObservation != null) connection.setRequestProperty("X-Alarm-Capacity-Client","1")
+            if (desired && capacityObservation != null) {
+                connection.setRequestProperty("X-Alarm-Capacity-Client","1")
+                connection.setRequestProperty("X-Alarm-Capacity-Tiers","3")
+            }
             connection.connectTimeout = connectTimeoutMs
             connection.readTimeout = readTimeoutMs
             connection.useCaches = false

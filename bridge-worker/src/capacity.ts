@@ -6,7 +6,14 @@ const MINUTE = 60_000;
 const limits = { reads: 5_000_000, writes: 100_000 };
 type Metric = keyof typeof limits;
 type Counts = Record<Metric,number>;
-export type Sample = {day:string; at:number; level:"ok"|"warning"|"critical"; metric:Metric; percent:number; minutesLeft:number|null};
+export type Sample = {day:string; at:number; level:"ok"|"warning"|"critical"; metric:Metric; percent:number; minutesLeft:number|null; urgency?:"low"|"high"};
+
+function deliveryLevel(sample: Sample) {
+  if (sample.level !== "critical") return sample.level;
+  // Earlier collectors encoded both a 30% crossing and an imminent lockout as critical.
+  return sample.urgency ?? (sample.percent >= 50 || sample.percent < 30 ||
+    (sample.minutesLeft !== null && sample.minutesLeft <= 60) ? "high" : "low");
+}
 export function assess(today:Counts,recent:Counts,previous:Counts,history:Counts[],at:number):Sample {
   const day=new Date(at).toISOString().slice(0,10);
   const toReset=(Date.parse(day+"T00:00:00Z")+86400000-at)/MINUTE;
@@ -18,13 +25,15 @@ export function assess(today:Counts,recent:Counts,previous:Counts,history:Counts
     const rate=(burst?recent[metric]:sustained)/15;
     const left=rate>0?Math.max(0,(limit-used)/rate):Infinity;
     const trend=left<toReset && (burst || (normal.length>=3 && sustained>=Math.max(0.01*limit,2*(normal[Math.floor(normal.length/2)]??0))));
-    const critical = used >= 0.30 * limit || (trend && left <= 60);
+    const high = used >= 0.50 * limit || (trend && left <= 60);
+    const critical = high || used >= 0.30 * limit;
     const warning = used >= 0.15 * limit || (trend && left <= 360);
     const level = critical ? "critical" : warning ? "warning" : "ok";
-    return {day,at,level,metric,percent:Math.floor(100*used/limit),minutesLeft:Number.isFinite(left)?Math.ceil(left):null} satisfies Sample;
+    const urgency = high ? "high" : critical ? "low" : undefined;
+    return {day,at,level,urgency,metric,percent:Math.floor(100*used/limit),minutesLeft:Number.isFinite(left)?Math.ceil(left):null} satisfies Sample;
   });
-  const rank={ok:0,warning:1,critical:2};
-  return candidates.sort((a,b)=>rank[b.level]-rank[a.level]||b.percent-a.percent)[0]!;
+  const rank={ok:0,warning:1,low:2,high:3};
+  return candidates.sort((a,b)=>rank[deliveryLevel(b)]-rank[deliveryLevel(a)]||b.percent-a.percent)[0]!;
 }
 
 // Account-wide control-plane analytics. These calls do not query D1.
@@ -54,11 +63,11 @@ export function isCapacityLimit(error:unknown):boolean {
   }
   return false;
 }
-export async function capacityForPhone(env:Env,now=Date.now()):Promise<string>{
+export async function capacityForPhone(env:Env,now=Date.now(),tiered=false):Promise<string>{
   const s=await env.OAUTH_KV.get<Sample>(CAPACITY_KEY,"json");
   if(s && s.at<=now && now-s.at<20*MINUTE && s.day!==new Date(now).toISOString().slice(0,10) && now%86400000<15*MINUTE)return "rollover";
   if(!s||!Number.isFinite(s.at)||s.at>now||now-s.at>45*MINUTE||s.day!==new Date(now).toISOString().slice(0,10)||!["ok","warning","critical"].includes(s.level))return "stale";
-  return [s.level,s.day,s.metric,s.percent,s.minutesLeft??"-",s.at].join(",");
+  return [tiered ? deliveryLevel(s) : s.level,s.day,s.metric,s.percent,s.minutesLeft??"-",s.at].join(",");
 }
 export async function capacityTick(env:Env,now:number){
   if (env.CAPACITY_ANALYTICS_TOKEN && env.CAPACITY_ACCOUNT_ID && Math.floor(now/MINUTE)%10===0 && now%86400000>=6*MINUTE) {
@@ -70,9 +79,10 @@ export async function capacityTick(env:Env,now:number){
       console.warn("capacity_cloud_sample_unavailable");
     }
   }
-  const [level,day]=(await capacityForPhone(env,now)).split(",");
-  if(level!=="warning"&&level!=="critical")return;
-  const key="capacity-monitor:v1:wake:"+day+":"+level;
+  const [level,day]=(await capacityForPhone(env,now,true)).split(",");
+  if(level!=="warning"&&level!=="low"&&level!=="high")return;
+  // Reuse the previously issued 30% wake when upgrading in the middle of a quota day.
+  const key="capacity-monitor:v1:wake:"+day+":"+(level==="low"?"critical":level);
   if(await env.OAUTH_KV.get(key))return;
   try { await sendWakeHints(env); } catch(error) { if(!isCapacityLimit(error))throw error; return; }
   await env.OAUTH_KV.put(key,"1",{expirationTtl:86400});

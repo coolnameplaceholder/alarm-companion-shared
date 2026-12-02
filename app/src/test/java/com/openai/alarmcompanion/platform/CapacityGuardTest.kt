@@ -43,7 +43,8 @@ class CapacityGuardTest {
         for (time in listOf("2026-12-03T00:00:00", "2026-12-03T04:15:00", "2026-12-03T08:59:59.999")) {
             val at = local(time)
             feed("warning", 15, 140, at, at)
-            feed("critical", 30, 55, at, at)
+            feed("low", 30, 0, at, at)
+            feed("high", 50, 0, at, at)
             CapacityGuard.observe(c, "blocked", at)
         }
         assertTrue(nm.activeNotifications.isEmpty())
@@ -88,12 +89,32 @@ class CapacityGuardTest {
         assertTrue(nm.getNotificationChannel(CapacityGuard.WARNING).shouldVibrate())
         nm.cancel(warning.id)
         feed("warning",16,130);assertTrue(nm.activeNotifications.isEmpty())
-        feed("critical",30,50)
+        feed("low",30,0)
+        assertEquals(CapacityGuard.LOW,nm.activeNotifications.single().notification.channelId)
+        val low=nm.getNotificationChannel(CapacityGuard.LOW)
+        assertEquals("android.resource://${c.packageName}/raw/capacity_low_chime",low.sound.toString())
+        assertEquals(android.media.AudioAttributes.USAGE_ALARM,low.audioAttributes.usage)
+        assertTrue(c.resources.openRawResource(com.openai.alarmcompanion.R.raw.capacity_low_chime).use { it.read() >= 0 })
+        nm.cancelAll()
+        feed("low",49,0);assertTrue(nm.activeNotifications.isEmpty())
+        feed("high",50,0)
         assertEquals(CapacityGuard.CRITICAL,nm.activeNotifications.single().notification.channelId)
         val ch=nm.getNotificationChannel(CapacityGuard.CRITICAL)
         assertNotNull(ch.sound);assertEquals(android.media.AudioAttributes.USAGE_ALARM,ch.audioAttributes.usage)
         nm.cancelAll();CapacityGuard.observe(c,"blocked",t);assertTrue(nm.activeNotifications.isEmpty())
     }
+    @Test fun upgradeAfterTodays30PercentAlarmAllowsOnlyTheNewHighAlert() {
+        val settings=c.createDeviceProtectedStorageContext().getSharedPreferences("capacity_watch_v1",0)
+        settings.edit().putString("alert_day","2026-12-03").putInt("rank",2).commit()
+        feed("critical",31,500);feed("low",31,500)
+        assertTrue(nm.activeNotifications.isEmpty())
+        feed("high",50,500)
+        assertEquals(CapacityGuard.CRITICAL,nm.activeNotifications.single().notification.channelId)
+        nm.cancelAll()
+        CapacityGuard.observe(c,"high,2026-12-03,writes,61,-,$t",t)
+        assertTrue(nm.activeNotifications.isEmpty())
+    }
+
     @Test fun anOldProjectionCannotSoundDuringAnOutageAndAFreshCriticalReadingStillCan() {
         feed("warning", 18, 75)
         nm.cancelAll()

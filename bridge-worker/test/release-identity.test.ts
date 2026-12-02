@@ -6,7 +6,7 @@ test("runtime identity reports the executing version and exact supplied source w
  const source="a".repeat(40);
  const version="12345678-1234-1234-1234-123456789abc";
  const env={WORKER_SOURCE_COMMIT:source,WORKER_DEPLOYMENT_ID:"stale",CF_VERSION_METADATA:{id:version,tag:"release",timestamp:"2026-10-07T00:00:00Z"}};
- assert.deepEqual(workerIdentity(env),{version:"1.8.17",source_commit:source,version_id:version,deployment_id:null});
+ assert.deepEqual(workerIdentity(env),{version:"1.8.18",source_commit:source,version_id:version,deployment_id:null});
  const response=healthResponse(env);
  assert.equal(response.headers.get("Cache-Control"),"no-store");
  const health=await response.json() as Record<string,unknown>;

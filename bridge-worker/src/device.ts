@@ -183,7 +183,7 @@ async function handleDeviceRoute(request:Request,env:Env,ctx?:ExecutionContext):
     const desired=rows.results.map(a=>desiredJson(a));
     const response=json({version:"1",desired});
     if (env.CAPACITY_MONITOR_ENABLED === "true" && request.headers.get("X-Alarm-Capacity-Client")==="1") {
-      response.headers.set("X-Alarm-Capacity",await capacityForPhone(env).catch(()=>"stale"));
+      response.headers.set("X-Alarm-Capacity",await capacityForPhone(env,Date.now(),request.headers.get("X-Alarm-Capacity-Tiers")==="3").catch(()=>"stale"));
     }
     return response;
   }

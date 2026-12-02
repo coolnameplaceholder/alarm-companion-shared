@@ -16,4 +16,4 @@ export const MAX_LIST_LIMIT = 100;
 export const MAX_HISTORY_LIMIT = 200;
 
 export const SERVICE_NAME = "alarm-companion";
-export const SERVICE_VERSION = "1.8.17";
+export const SERVICE_VERSION = "1.8.18";

@@ -32,8 +32,8 @@ android {
         applicationId = "com.openai.alarmcompanion"
         minSdk = 26
         targetSdk = 35
-        versionCode = 42
-        versionName = "1.9.21"
+        versionCode = 43
+        versionName = "1.9.22"
         buildConfigField("String", "INSTANCE_BRIDGE_URL", instanceString("bridgeUrl"))
         buildConfigField("String", "INSTANCE_GOOGLE_EMAIL", instanceString("googleEmail"))
         buildConfigField("String", "INSTANCE_LABEL", instanceString("label"))

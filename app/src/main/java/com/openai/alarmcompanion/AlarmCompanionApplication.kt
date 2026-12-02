@@ -14,6 +14,7 @@ class AlarmCompanionApplication : Application() {
         super.onCreate()
 
         runCatching { com.openai.alarmcompanion.platform.CapacityGuard.retireConnectivityTimer(this) }
+        runCatching { com.openai.alarmcompanion.platform.CapacityGuard.channels(this) }
         runCatching { AlarmWidgetUpdater.requestUpdate(this) }
 
         // Fallback must remain useful even when Firebase initialization/token acquisition is unavailable.

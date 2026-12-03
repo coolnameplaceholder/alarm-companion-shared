@@ -9,6 +9,7 @@ import { deviceRoute } from "./device.ts";
 import { capacityTick } from "./capacity.ts";
 import { materializeAll } from "./series.ts";
 import { materializeDailyRoutines } from "./daily-routines.ts";
+import { fundingTickDue, runFundingTick } from "./funding.ts";
 import { processSheetOutbox, repairSheetMirror } from "./sheets.ts";
 import { publicPageResponse } from "./public.ts";
 
@@ -95,6 +96,12 @@ export function createStagingWorker(options: WorkerOptions = {}) {
     async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext) {
       if (!instanceIdentityMatches(env)) return;
       const minute=Math.floor(controller.scheduledTime/60_000);
+      if (fundingTickDue(env, controller.scheduledTime)) {
+        ctx.waitUntil(runFundingTick(env, controller.scheduledTime).catch((error:unknown)=>{
+          const code=error instanceof Error && /^(?:funding_|sheets_oauth_|sheet_resource_check_|google_identity_check_|unauthorized_)[a-z0-9_]+$/.test(error.message)?error.message:"funding_tick_incomplete";
+          throw Error(code);
+        }));
+      }
       ctx.waitUntil(processSheetOutbox(env).catch(()=>undefined));
       // Expiry only reclaims space. The unique nonce insert on every signed request
       // stays authoritative if a cleanup is delayed or a cron is delivered twice.

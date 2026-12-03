@@ -8,6 +8,9 @@ export interface AuthProps {
 }
 
 export interface Env {
+  FUNDING_SHEET_ID?: string;
+  FUNDING_MONITOR_GID?: string;
+  FUNDING_COMMISSION_UNTIL?: string;
   CAPACITY_MONITOR_ENABLED?: string;
   CAPACITY_ACCOUNT_ID?: string;
   CAPACITY_ANALYTICS_TOKEN?: string;

@@ -207,3 +207,30 @@ export async function getSheetSyncHealth(env:Env){
 
 async function pendingCount(env:Env){return (await env.ALARM_DB.prepare("SELECT COUNT(*) AS n FROM sheet_sync_outbox WHERE delivered_at IS NULL").first<{n:number}>())?.n??0;}
 function message(error:unknown){return (error instanceof Error?error.message:String(error)).slice(0,500);}
+
+// Both the identity and ownership check apply to this separate, deployment-pinned workbook.
+export async function fundingCells(env:Env, ranges:string[], updates?:unknown[][][], fetcher:Fetcher=fetch) {
+  if (!env.FUNDING_SHEET_ID || !/^[A-Za-z0-9_-]+$/.test(env.FUNDING_SHEET_ID)) throw Error("funding_sheet_unconfigured");
+  const target={...env,GOOGLE_SHEETS_SPREADSHEET_ID:env.FUNDING_SHEET_ID};
+  const read=new Set(["A2:B13","D2:E4","E15","F16:J46","L1:M12","L16:R500"]);
+  const scoped=ranges.map(cells=>{
+    if (updates ? !/^(M9:M11|M12|L(?:[1-9]\d{1,2}):R(?:[1-9]\d{1,2}))$/.test(cells) : !read.has(cells)) throw Error("funding_range_invalid");
+    if(updates && cells.startsWith("L")){
+      const [a,b]=cells.match(/\d+/g)!.map(Number);
+      if(a!==b||a<17||a>500)throw Error("funding_journal_range_invalid");
+    }
+    return "'Autopay Monitor'!"+cells;
+  });
+  const params=new URLSearchParams({valueRenderOption:"UNFORMATTED_VALUE"});
+  for(const r of scoped) params.append("ranges",r);
+  const token=await accessToken(target,fetcher);
+  const response=await fetcher(base(target)+(updates?"/values:batchUpdate":"/values:batchGet?"+params),{
+    method:updates?"POST":"GET",redirect:"error",headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"},
+    ...(updates?{body:JSON.stringify({valueInputOption:"RAW",data:scoped.map((range,i)=>({range,values:updates[i]}))})}:{})
+  });
+  if(!response.ok)throw Error("funding_sheet_http_"+response.status);
+  if(updates)return [];
+  const payload=await response.json() as {valueRanges?:{values?:unknown[][]}[]};
+  if(payload.valueRanges?.length!==scoped.length)throw Error("funding_sheet_incomplete");
+  return payload.valueRanges.map(r=>r.values??[]);
+}

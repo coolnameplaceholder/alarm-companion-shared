@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test, { beforeEach } from "node:test";
 import { sqliteEnv } from "./sqlite-d1.ts";
 import { mutateAlarm } from "../src/ledger.ts";
-import { googleIdentityAccepted, processSheetOutbox, repairSheetMirror, sheetConfigured } from "../src/sheets.ts";
+import { fundingCells, googleIdentityAccepted, processSheetOutbox, repairSheetMirror, sheetConfigured } from "../src/sheets.ts";
 import { createSeries } from "../src/series.ts";
 import { rescheduleAlarm } from "../src/reschedule.ts";
 import { GOOGLE_AUTHORIZED_EMAIL } from "../src/instance-config.ts";
@@ -153,4 +153,27 @@ test("reschedule and cancel update one existing mirror row",async()=>{
   await processSheetOutbox(f.env,f.fetcher,now+180_000);
   assert.equal(f.rows.length,2);assert.equal(f.rows[1]?.[2],3);assert.equal(f.rows[1]?.[3],"canceled");assert.equal(f.rows[1]?.[6],"CANCELED");
   f.env.sqlite.close();
+});
+
+test("private funding reads and writes pin the owner workbook and reject redirects in the edge runtime",async()=>{
+  const env=Object.assign(isolatedOAuthEnv("alarm-mirror"),{FUNDING_SHEET_ID:"funding-test"});
+  let status=200;
+  const fetcher=async(input:RequestInfo|URL,init?:RequestInit)=>{
+    const url=new URL(String(input));
+    if(url.pathname==="/token")return Response.json({access_token:"fixture",expires_in:3600});
+    if(url.pathname==="/tokeninfo")return Response.json({email:GOOGLE_AUTHORIZED_EMAIL,email_verified:true});
+    if(url.pathname==="/drive/v3/files/funding-test")return Response.json({id:"funding-test",owners:[{emailAddress:GOOGLE_AUTHORIZED_EMAIL}],capabilities:{canEdit:true}});
+    assert.equal(url.host,"sheets.googleapis.com");assert.equal(init?.redirect,"manual");
+    if(status===302)return new Response(null,{status,headers:{Location:"https://unrelated.example/"}});
+    if(init?.method==="POST"){
+      const payload=JSON.parse(String(init.body));assert.equal(payload.data[0].range,"'Autopay Monitor'!M12");assert.equal(payload.valueInputOption,"RAW");
+      return Response.json({});
+    }
+    assert.deepEqual(url.searchParams.getAll("ranges"),["'Autopay Monitor'!E15"]);
+    return Response.json({valueRanges:[{values:[[123]]}]});
+  };
+  assert.deepEqual(await fundingCells(env,["E15"],undefined,fetcher as typeof fetch),[[[123]]]);
+  await fundingCells(env,["M12"],[[["receipt"]]],fetcher as typeof fetch);
+  await assert.rejects(fundingCells(env,["A2:B13"],[[["wrong scope"]]],fetcher as typeof fetch),/range_invalid/);
+  status=302;await assert.rejects(fundingCells(env,["E15"],undefined,fetcher as typeof fetch),/funding_sheet_http_302/);
 });

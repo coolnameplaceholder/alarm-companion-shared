@@ -4,12 +4,27 @@ import {mutateAlarm} from "./ledger.ts";
 import {sendWakeHints} from "./fcm.ts";
 
 const zone="America/New_York", minute=60_000, day=86400000;
-const eastern=new Intl.DateTimeFormat("sv-SE",{timeZone:zone,dateStyle:"short",timeStyle:"short",hourCycle:"h23"});
+const eastern=new Intl.DateTimeFormat("en-US",{timeZone:zone,year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",hourCycle:"h23"});
 const ranges=["A2:B13","D2:E4","E15","F16:J46","L1:M12","L16:R500"];
 const header=["Date NY","Kind","Risk episode","Request ID","Alarm ID","Delivery result","Last checked"];
 const suffix="-7f4d-47d4-a826-41a90e010001";
 const iso=(time:number)=>new Date(time).toISOString();
-const local=(time:number)=>eastern.format(time);
+function local(time:number){
+  const p=Object.fromEntries(eastern.formatToParts(time).map(({type,value})=>[type,value]));
+  return p.year+"-"+p.month+"-"+p.day+" "+p.hour+":"+p.minute;
+}
+async function stage<T>(name:string,fn:()=>Promise<T>){
+  try{return await fn();}catch(e){
+    const error=e instanceof Error?e:new Error();
+    const safe=/^(funding_|sheets_|sheet_resource_check_|google_identity_check_|unauthorized_)[a-z0-9_]+$/.test(error.message)?error.message:
+      /invalid time value/i.test(error.message)?"invalid_time":/illegal invocation/i.test(error.message)?"illegal_invocation":
+      /subrequest/i.test(error.message)?"subrequest_limit":/D1_ERROR/i.test(error.message)?"database_error":
+      /network|connection|fetch failed/i.test(error.message)?"network_error":error.name.replace(/[^a-zA-Z]/g,"").toLowerCase();
+    // Only code coordinates are retained. Never include cell values or upstream response text.
+    const coordinates=error.stack?.match(/:(\d+):(\d+)\)?(?:\n|$)/);
+    throw Error("funding_"+name+"_"+safe+(coordinates?"_"+coordinates[1]+"_"+coordinates[2]:""));
+  }
+}
 const requestFor=(date:string)=>date.replaceAll("-","")+suffix;
 type Grid=unknown[][];
 type State={key:string;since:string};
@@ -35,7 +50,7 @@ export function fundingTickDue(env:Env,at:number){
   if(!env.FUNDING_SHEET_ID||!/^\d+$/.test(env.FUNDING_MONITOR_GID??""))return false;
   const time=local(at).slice(-5);
   return ["10:00","10:05","10:10","10:15","10:18","10:25"].includes(time) ||
-    (commissioning(env,at)&&new Date(at).getUTCMinutes()%5===0);
+    commissioning(env,at);
 }
 function controls(rows:Grid){return Object.fromEntries(rows.map(row=>[String(row[0]),row[1]]));}
 function checkLabels(rows:Grid,expected:string[]){
@@ -130,19 +145,19 @@ function journalRange(row:number){return "L"+row+":R"+row;}
 export async function runFundingTick(env:Env,scheduled:number,clock:Clock=Date.now,io:Access={
   read:()=>fundingCells(env,ranges),write:(r,v)=>fundingCells(env,r,v),wake:()=>sendWakeHints(env)
 }){
-  const data=await io.read(),c=controls(data[4]);
+  const data=await stage("read",io.read),c=controls(data[4]);
   const shadow=c["Sender mode"]==="SHADOW",now=clock(),date=local(now).slice(0,10);
   if(!shadow&&c["Sender mode"]!=="LIVE")return;
   const scheduledMorning=local(scheduled).slice(-5).startsWith("10:")&&local(scheduled).slice(0,10)===date;
   if(!scheduledMorning&&!(shadow&&commissioning(env,now)))return;
   // Commissioning replays today's morning forecast without permission to create an alarm.
   const decisionTime=shadow&&!scheduledMorning?now-(Number(local(now).slice(-5,-3))*60+Number(local(now).slice(-2))-600)*minute:now;
-  const d=await evaluateFunding(data,decisionTime);
+  const d=await stage("forecast",()=>evaluateFunding(data,decisionTime));
   if(shadow){
     if(!c["Shadow comparison"]){
-      const proof=await evidence(env,String(c["Test request ID"]));
+      const proof=await stage("trial",()=>evidence(env,String(c["Test request ID"])));
       const verified=proof?.id===c["Test alarm ID"]&&proof?.status==="PHONE_CONFIRMED";
-      await io.write(["M12"],[[[date+" 10:00 NY replay: "+d.action+" "+d.reason+"; readiness phone proof "+(verified?"confirmed":"unverified")]]]);
+      await stage("receipt",()=>io.write(["M12"],[[[date+" 10:00 NY replay: "+d.action+" "+d.reason+"; readiness phone proof "+(verified?"confirmed":"unverified")]]]));
     }
     return;
   }
